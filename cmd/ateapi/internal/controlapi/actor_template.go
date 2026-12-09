@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/ateapi/internal/defaults"
@@ -171,10 +172,43 @@ type actorTemplateGetter interface {
 // tolerates it and cleans up without the template.
 var errActorTemplateNotFound = apierror.FailedPrecondition("actor template not found")
 
-// resolveActorTemplate resolves the substrate ActorTemplate the actor's
-// actor_template ref names. A missing template surfaces as
-// errActorTemplateNotFound.
+// specUIDNamespace is the UUIDv5 namespace specUID hashes under.
+var specUIDNamespace = uuid.MustParse("5a1d7f0e-3c0b-4a6e-9a55-6f1f6a7f2c11")
+
+// specUID derives a UID from the content of spec. Two specs get the same UID
+// only if their deterministic serializations are byte-equal.
+func specUID(spec *ateapi.ActorSpec) (string, error) {
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("while marshaling actor spec: %w", err)
+	}
+	return uuid.NewSHA1(specUIDNamespace, b).String(), nil
+}
+
+// templateFromSpec wraps spec in an ActorTemplate so that the flows written
+// against templates run on an actor that carries its own spec. The template
+// has no name, worker_selector or status, and its UID is specUID(spec).
+func templateFromSpec(atespace string, spec *ateapi.ActorSpec) (*ateapi.ActorTemplate, error) {
+	uid, err := specUID(spec)
+	if err != nil {
+		return nil, err
+	}
+	return &ateapi.ActorTemplate{
+		Metadata:       &ateapi.ResourceMetadata{Atespace: atespace, Uid: uid},
+		Containers:     spec.GetContainers(),
+		Volumes:        spec.GetVolumes(),
+		SnapshotConfig: spec.GetSnapshotConfig(),
+		Resources:      spec.GetResources(),
+	}, nil
+}
+
+// resolveActorTemplate returns the ActorTemplate the actor runs: the one its
+// actor_template ref names, or one built from its spec. A missing template
+// surfaces as errActorTemplateNotFound.
 func resolveActorTemplate(ctx context.Context, st actorTemplateGetter, actor *ateapi.Actor) (*ateapi.ActorTemplate, error) {
+	if spec := actor.GetSpec(); spec != nil {
+		return templateFromSpec(actor.GetMetadata().GetAtespace(), spec)
+	}
 	templateRef := resources.ActorTemplateRefFromObjectRef(actor.GetActorTemplate())
 	template, err := st.GetActorTemplate(ctx, templateRef)
 	if errors.Is(err, store.ErrNotFound) {

@@ -103,7 +103,26 @@ func applyContainerDefaults(c *ateapi.Container) {
 
 func applyAccessPolicyDefaults(*ateapi.AccessPolicy) {}
 
-func applyActorDefaults(*ateapi.Actor) {}
+func applyActorDefaults(a *ateapi.Actor) {
+	applyActorSpecDefaults(a.GetSpec())
+}
+
+// applyActorSpecDefaults leaves golden_snapshot_config unset: a spec held on
+// an actor has no golden snapshot.
+func applyActorSpecDefaults(s *ateapi.ActorSpec) {
+	if s == nil {
+		return
+	}
+	if s.SnapshotConfig == nil {
+		s.SnapshotConfig = &ateapi.SnapshotConfig{}
+	}
+	if s.SnapshotConfig.PreferredFidelity == ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		s.SnapshotConfig.PreferredFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	}
+	for _, c := range s.Containers {
+		applyContainerDefaults(c)
+	}
+}
 
 func applyAtespaceDefaults(*ateapi.Atespace) {}
 
@@ -131,6 +150,10 @@ func applyExternalVolumeDefaults(*ateapi.ExternalVolume) {}
 
 func applyExternalVolumeClassDefaults(*ateapi.ExternalVolumeClass) {}
 
-func applyTagDefaults(*ateapi.Tag) {}
+// applyTagDefaults defaults the recorded spec the way an actor's is, so that
+// a spec read from a tag hashes to the same UID on an actor.
+func applyTagDefaults(t *ateapi.Tag) {
+	applyActorSpecDefaults(t.GetStatus().GetSpec())
+}
 
 func applyWorkerDefaults(*ateapi.Worker) {}

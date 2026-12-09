@@ -130,6 +130,16 @@ func onActorTemplate(relation string, ref resourceRef, fldPath *field.Path) ([]c
 	return []check{{relation: relation, object: ActorTemplateObject(ref.GetAtespace(), ref.GetName())}}, nil
 }
 
+// onActorTemplateOrSpec is the can_use_template check on the template an
+// actor references. An actor that carries its own spec references none, so it
+// needs no check.
+func onActorTemplateOrSpec(actor *ateapi.Actor) ([]check, field.ErrorList) {
+	if actor.GetSpec() != nil {
+		return nil, nil
+	}
+	return onActorTemplate(RelationCanUseTemplate, actor.GetActorTemplate(), field.NewPath("actor", "actor_template"))
+}
+
 func onTag(relation string, ref resourceRef, fldPath *field.Path) ([]check, field.ErrorList) {
 	if errs := validateRef(ref, fldPath); len(errs) > 0 {
 		return nil, errs
@@ -241,7 +251,7 @@ var defaultRPCPermissions = map[string]rpcRule{
 	// the handler checks the tag's scope, completion and template.
 	ateapi.Control_CreateActor_FullMethodName: rule(checksOf(func(r *ateapi.CreateActorRequest) ([]check, field.ErrorList) {
 		actorChecks, actorErrs := onAtespace(RelationCanCreateActor, r.GetActor().GetMetadata().GetAtespace(), field.NewPath("actor", "metadata", "atespace"))
-		templateChecks, templateErrs := onActorTemplate(RelationCanUseTemplate, r.GetActor().GetActorTemplate(), field.NewPath("actor", "actor_template"))
+		templateChecks, templateErrs := onActorTemplateOrSpec(r.GetActor())
 		checks, errs := both(actorChecks, actorErrs, templateChecks, templateErrs)
 		tagChecks, tagErrs := onSourceTag(r.GetActor().GetSourceTag(), field.NewPath("actor", "source_tag"))
 		return both(checks, errs, tagChecks, tagErrs)
@@ -254,7 +264,7 @@ var defaultRPCPermissions = map[string]rpcRule{
 	})),
 	ateapi.Control_UpdateActor_FullMethodName: rule(checksOf(func(r *ateapi.UpdateActorRequest) ([]check, field.ErrorList) {
 		actorChecks, actorErrs := onActor(RelationCanUpdate, r.GetActor().GetMetadata(), field.NewPath("actor", "metadata"))
-		templateChecks, templateErrs := onActorTemplate(RelationCanUseTemplate, r.GetActor().GetActorTemplate(), field.NewPath("actor", "actor_template"))
+		templateChecks, templateErrs := onActorTemplateOrSpec(r.GetActor())
 		return both(actorChecks, actorErrs, templateChecks, templateErrs)
 	})),
 	ateapi.Control_DeleteActor_FullMethodName: rule(checksOf(func(r *ateapi.DeleteActorRequest) ([]check, field.ErrorList) {

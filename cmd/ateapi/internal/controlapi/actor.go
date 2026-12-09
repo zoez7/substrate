@@ -105,7 +105,7 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 	}
 	var sourceTag *ateapi.Tag
 	if tagRef != nil {
-		sourceTag, err = s.resolveTagSource(ctx, inActor.GetMetadata().GetAtespace(), tagRef, template)
+		sourceTag, err = s.resolveTagSource(ctx, inActor.GetMetadata().GetAtespace(), tagRef, template, inActor.GetSpec() != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -177,8 +177,11 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 
 // resolveTagSource resolves a CreateActor request's source tag
 // and checks that the tag is usable for creating an Actor in actorAtespace
-// from template.
-func (s *ServiceImpl) resolveTagSource(ctx context.Context, actorAtespace string, tagRef *ateapi.ObjectRef, template *ateapi.ActorTemplate) (*ateapi.Tag, error) {
+// from template. inline says the actor carries its own spec; such an actor
+// may clone a tag taken under a different spec if the tag records that spec
+// and both lay out volumes the same way. Its first resume then restores only
+// the volumes.
+func (s *ServiceImpl) resolveTagSource(ctx context.Context, actorAtespace string, tagRef *ateapi.ObjectRef, template *ateapi.ActorTemplate, inline bool) (*ateapi.Tag, error) {
 	tag, err := s.store.GetTag(ctx, resources.TagRefFromObjectRef(tagRef))
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, apierror.FailedPrecondition("Tag not found").WithCause(err)
@@ -204,9 +207,23 @@ func (s *ServiceImpl) resolveTagSource(ctx context.Context, actorAtespace string
 	if tagDurableSnapshotURI(tag, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED) == "" {
 		return nil, apierror.FailedPrecondition("source Tag is still being created or failed creation")
 	}
-	// TODO: Permit compatible VOLUMES snapshots when runtimes can extract portable data.
-	if tag.GetStatus().GetActorTemplateUid() != template.GetMetadata().GetUid() {
+	if tag.GetStatus().GetActorTemplateUid() == template.GetMetadata().GetUid() {
+		return tag, nil
+	}
+	if !inline {
+		// TODO: Permit compatible VOLUMES snapshots when runtimes can extract portable data.
 		return nil, apierror.FailedPrecondition("source Tag must be taken from an actor with ActorTemplate uid %q", tag.GetStatus().GetActorTemplateUid())
+	}
+	tagSpec := tag.GetStatus().GetSpec()
+	if tagSpec == nil {
+		return nil, apierror.FailedPrecondition("source Tag records no spec; an actor with a spec can only be created from a tag taken from an actor with a spec")
+	}
+	tagTemplate, err := templateFromSpec(tag.GetMetadata().GetAtespace(), tagSpec)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateTemplateVolumesUnchanged(tagTemplate, template); err != nil {
+		return nil, err
 	}
 	return tag, nil
 }
@@ -350,10 +367,13 @@ func (s *ServiceImpl) validatedActorMutation(ctx context.Context, mutate func(*a
 		// cleanly), and the replacement's volumes and volume mounts must match
 		// the old template's. It must also store snapshots under the location
 		// the actor's own already live in.
-		if !proto.Equal(oldVal.GetActorTemplate(), newVal.GetActorTemplate()) {
+		if (oldVal.GetSpec() != nil) != (newVal.GetSpec() != nil) {
+			return apierror.FailedPrecondition("an actor cannot be switched between actor_template and spec")
+		}
+		if !proto.Equal(oldVal.GetActorTemplate(), newVal.GetActorTemplate()) || !proto.Equal(oldVal.GetSpec(), newVal.GetSpec()) {
 			if state := oldVal.GetStatus().GetState(); state != ateapi.ActorState_ACTOR_STATE_SUSPENDED {
 				return apierror.FailedPrecondition(
-					"actor must be %s to change its actor template (got: %s)", ateapi.ActorState_ACTOR_STATE_SUSPENDED, state)
+					"actor must be %s to change its actor template or spec (got: %s)", ateapi.ActorState_ACTOR_STATE_SUSPENDED, state)
 			}
 			newTemplate, err := resolveActorTemplate(ctx, s.store, newVal)
 			if err != nil {

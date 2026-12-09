@@ -62,11 +62,18 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 	if value.GetGoldenEgressPolicy() != nil && value.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
 		errs = append(errs, field.Forbidden(fldPath.Child("golden_egress_policy"), "requires golden snapshots to be enabled"))
 	}
-	declared := make(map[string]bool, len(value.GetVolumes()))
-	for _, vol := range value.GetVolumes() {
+	return append(errs, validateVolumeMountsDeclared(fldPath, value.GetVolumes(), value.GetContainers())...)
+}
+
+// validateVolumeMountsDeclared requires every volume mount to reference one
+// of volumes.
+func validateVolumeMountsDeclared(fldPath *field.Path, volumes []*ateapi.Volume, containers []*ateapi.Container) field.ErrorList {
+	var errs field.ErrorList
+	declared := make(map[string]bool, len(volumes))
+	for _, vol := range volumes {
 		declared[vol.GetName()] = true
 	}
-	for i, ctr := range value.GetContainers() {
+	for i, ctr := range containers {
 		for j, mount := range ctr.GetVolumeMounts() {
 			name := mount.GetName()
 			if name == "" {

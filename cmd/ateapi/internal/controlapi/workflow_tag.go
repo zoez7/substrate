@@ -426,6 +426,11 @@ func (w *ActorWorkflow) ensureTagReserved(ctx context.Context, tagRef resources.
 			// memory under the new one's identity, past the data-only downgrade a resume of
 			// the actor itself would take.
 			ActorTemplateUid: snapshot.GetActorTemplateUid(),
+			// The actor's current spec, which differs from the one the
+			// snapshot was taken under if the actor was updated after its
+			// suspend. A clone that reuses it then gets a different UID from
+			// actor_template_uid and restores only the volumes.
+			Spec: proto.CloneOf(actor.GetSpec()),
 		},
 	}
 

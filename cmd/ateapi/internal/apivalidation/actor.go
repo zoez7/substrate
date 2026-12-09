@@ -141,3 +141,9 @@ func ValidateCustom_WorkerAssignment_WorkerPodIps(_ context.Context, _ operation
 func ValidateCustom_WorkerAssignment_WorkerSpiffeId(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
 	return validateSPIFFEID(fldPath, *value)
 }
+
+// ValidateCustom_Actor_Spec applies the template's volume mount rule to a
+// spec held on an actor.
+func ValidateCustom_Actor_Spec(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateapi.ActorSpec) field.ErrorList {
+	return validateVolumeMountsDeclared(fldPath, value.GetVolumes(), value.GetContainers())
+}
