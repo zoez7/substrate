@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/defaults"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/protobuf/proto"
@@ -40,15 +41,24 @@ func (p *Persistence) CreateActor(ctx context.Context, actor *ateapi.Actor) (*at
 		return nil, err
 	}
 
+	spec := dbActor.Spec
+	dbActor.Spec = nil
 	protoBytes, err := proto.Marshal(dbActor)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling actor: %w", err)
 	}
+	var specBytes []byte
+	if spec != nil {
+		specBytes, err = proto.Marshal(spec)
+		if err != nil {
+			return nil, fmt.Errorf("marshaling actor spec: %w", err)
+		}
+	}
 
 	_, err = p.pool.Exec(ctx, `
-		INSERT INTO actors (atespace, name, uid, version, proto)
-		VALUES ($1, $2, $3, $4, $5)`,
-		atespace, name, dbActor.GetMetadata().GetUid(), dbActor.GetMetadata().GetVersion(), protoBytes)
+		INSERT INTO actors (atespace, name, uid, version, proto, spec)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		atespace, name, dbActor.GetMetadata().GetUid(), dbActor.GetMetadata().GetVersion(), protoBytes, specBytes)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, store.ErrAlreadyExists
@@ -60,10 +70,43 @@ func (p *Persistence) CreateActor(ctx context.Context, actor *ateapi.Actor) (*at
 		}
 		return nil, fmt.Errorf("inserting actor %s/%s: %w", atespace, name, err)
 	}
+	dbActor.Spec = spec
 	return dbActor, nil
 }
 
+func unmarshalActorSpec(specBytes []byte, out *ateapi.Actor) error {
+	if len(specBytes) == 0 {
+		return nil
+	}
+	spec := &ateapi.ActorSpec{}
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(specBytes, spec); err != nil {
+		return fmt.Errorf("unmarshaling actor spec: %w", err)
+	}
+	out.Spec = spec
+	defaults.Apply(out)
+	return nil
+}
+
 func (p *Persistence) GetActor(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error) {
+	var protoBytes, specBytes []byte
+	err := p.pool.QueryRow(ctx, `SELECT proto, spec FROM actors WHERE atespace = $1 AND name = $2`, actorRef.Atespace, actorRef.Name).Scan(&protoBytes, &specBytes)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, fmt.Errorf("getting actor %s/%s: %w", actorRef.Atespace, actorRef.Name, err)
+	}
+	out := &ateapi.Actor{}
+	if err := unmarshalStored(protoBytes, out); err != nil {
+		return nil, fmt.Errorf("unmarshaling actor: %w", err)
+	}
+	if err := unmarshalActorSpec(specBytes, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (p *Persistence) GetActorWithoutSpec(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error) {
 	var protoBytes []byte
 	err := p.pool.QueryRow(ctx, `SELECT proto FROM actors WHERE atespace = $1 AND name = $2`, actorRef.Atespace, actorRef.Name).Scan(&protoBytes)
 	if err != nil {
@@ -83,23 +126,39 @@ func (p *Persistence) UpdateActor(ctx context.Context, actorRef resources.ActorR
 	if err := precondition.ValidateRequired(); err != nil {
 		return nil, err
 	}
-	return updateActor(ctx, p.pool, actorRef, precondition, mutate, false)
+	return updateActor(ctx, p.pool, actorRef, precondition, mutate, false, true)
+}
+
+func (p *Persistence) UpdateActorStatus(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition, mutate func(*ateapi.Actor) error) (*ateapi.Actor, error) {
+	if err := precondition.ValidateRequired(); err != nil {
+		return nil, err
+	}
+	return updateActor(ctx, p.pool, actorRef, precondition, mutate, false, false)
 }
 
 func (p *Persistence) MarkActorForDeletion(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition, mutate func(*ateapi.Actor) error) (*ateapi.Actor, error) {
-	return updateActor(ctx, p.pool, actorRef, precondition, mutate, true)
+	return updateActor(ctx, p.pool, actorRef, precondition, mutate, true, false)
 }
 
 // updateActor applies mutate to the stored actor through q, which is the pool
-// or a transaction the write must commit with.
-func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, precondition store.Precondition, mutate func(*ateapi.Actor) error, markForDeletion bool) (*ateapi.Actor, error) {
+// or a transaction the write must commit with. When includeSpec is false, the
+// spec column is neither read nor written.
+func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, precondition store.Precondition, mutate func(*ateapi.Actor) error, markForDeletion, includeSpec bool) (*ateapi.Actor, error) {
 	atespace, name := actorRef.Atespace, actorRef.Name
 	var currentUID string
 	var currentVersion int64
-	var currentBytes []byte
-	if err := q.QueryRow(ctx, `
+	var currentBytes, currentSpecBytes []byte
+	var err error
+	if includeSpec {
+		err = q.QueryRow(ctx, `
+			SELECT uid, version, proto, spec FROM actors
+			WHERE atespace = $1 AND name = $2`, atespace, name).Scan(&currentUID, &currentVersion, &currentBytes, &currentSpecBytes)
+	} else {
+		err = q.QueryRow(ctx, `
 			SELECT uid, version, proto FROM actors
-			WHERE atespace = $1 AND name = $2`, atespace, name).Scan(&currentUID, &currentVersion, &currentBytes); err != nil {
+			WHERE atespace = $1 AND name = $2`, atespace, name).Scan(&currentUID, &currentVersion, &currentBytes)
+	}
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -110,6 +169,11 @@ func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, pr
 	if err := unmarshalStored(currentBytes, dbActor); err != nil {
 		return nil, fmt.Errorf("unmarshaling actor for update: %w", err)
 	}
+	if includeSpec {
+		if err := unmarshalActorSpec(currentSpecBytes, dbActor); err != nil {
+			return nil, err
+		}
+	}
 	if err := validateProtoMetadataMatchesColumns("actor "+actorRef.String(), dbActor.GetMetadata(), currentUID, currentVersion); err != nil {
 		return nil, err
 	}
@@ -117,6 +181,10 @@ func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, pr
 		return nil, err
 	}
 	oldMeta := proto.CloneOf(dbActor.Metadata)
+	var oldSpec *ateapi.ActorSpec
+	if includeSpec && dbActor.Spec != nil {
+		oldSpec = proto.CloneOf(dbActor.Spec)
+	}
 	if mutate != nil {
 		if err := mutate(dbActor); err != nil {
 			return nil, err
@@ -132,15 +200,37 @@ func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, pr
 		dbActor.Metadata.DeleteTime = proto.CloneOf(dbActor.Metadata.UpdateTime)
 	}
 
+	newSpec := dbActor.Spec
+	dbActor.Spec = nil
 	updatedBytes, err := proto.Marshal(dbActor)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling actor: %w", err)
 	}
-	commandTag, err := q.Exec(ctx, `
+	var specChanged bool
+	if includeSpec {
+		specChanged = !proto.Equal(oldSpec, newSpec)
+	}
+	var commandTag interface{ RowsAffected() int64 }
+	if specChanged {
+		var updatedSpecBytes []byte
+		if newSpec != nil {
+			updatedSpecBytes, err = proto.Marshal(newSpec)
+			if err != nil {
+				return nil, fmt.Errorf("marshaling actor spec: %w", err)
+			}
+		}
+		commandTag, err = q.Exec(ctx, `
+			UPDATE actors
+			SET version = $1, proto = $2, spec = $3
+			WHERE atespace = $4 AND name = $5 AND uid = $6 AND version = $7`,
+			dbActor.GetMetadata().GetVersion(), updatedBytes, updatedSpecBytes, atespace, name, currentUID, currentVersion)
+	} else {
+		commandTag, err = q.Exec(ctx, `
 			UPDATE actors
 			SET version = $1, proto = $2
 			WHERE atespace = $3 AND name = $4 AND uid = $5 AND version = $6`,
-		dbActor.GetMetadata().GetVersion(), updatedBytes, atespace, name, currentUID, currentVersion)
+			dbActor.GetMetadata().GetVersion(), updatedBytes, atespace, name, currentUID, currentVersion)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("updating actor %s/%s: %w", atespace, name, err)
 	}
@@ -149,6 +239,9 @@ func updateActor(ctx context.Context, q querier, actorRef resources.ActorRef, pr
 	}
 	if commandTag.RowsAffected() != 1 {
 		return nil, fmt.Errorf("updating actor %s/%s affected %d rows, want 1", atespace, name, commandTag.RowsAffected())
+	}
+	if includeSpec {
+		dbActor.Spec = newSpec
 	}
 	return dbActor, nil
 }
@@ -162,8 +255,8 @@ func (p *Persistence) DeleteActor(ctx context.Context, actorRef resources.ActorR
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op once committed
 
 	// Locked so the Actor checked is the one the DELETE removes.
-	var protoBytes []byte
-	err = tx.QueryRow(ctx, `SELECT proto FROM actors WHERE atespace = $1 AND name = $2 FOR UPDATE`, atespace, name).Scan(&protoBytes)
+	var protoBytes, specBytes []byte
+	err = tx.QueryRow(ctx, `SELECT proto, spec FROM actors WHERE atespace = $1 AND name = $2 FOR UPDATE`, atespace, name).Scan(&protoBytes, &specBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -173,6 +266,9 @@ func (p *Persistence) DeleteActor(ctx context.Context, actorRef resources.ActorR
 	deleted := &ateapi.Actor{}
 	if err := unmarshalStored(protoBytes, deleted); err != nil {
 		return nil, fmt.Errorf("unmarshaling actor to delete: %w", err)
+	}
+	if err := unmarshalActorSpec(specBytes, deleted); err != nil {
+		return nil, err
 	}
 	if err := precondition.Check(deleted.GetMetadata()); err != nil {
 		return nil, err
@@ -218,7 +314,7 @@ func (p *Persistence) listActorsScoped(ctx context.Context, atespace string, pag
 	}
 
 	rows, err := p.pool.Query(ctx, `
-		SELECT name, proto FROM actors
+		SELECT name, proto, spec FROM actors
 		WHERE atespace = $1 AND ($2::text IS NULL OR name > $2)
 		ORDER BY name
 		LIMIT $3`, atespace, last, int64(pageSize)+1)
@@ -231,12 +327,15 @@ func (p *Persistence) listActorsScoped(ctx context.Context, atespace string, pag
 	var result []*ateapi.Actor
 	for rows.Next() {
 		var name string
-		var protoBytes []byte
-		if err := rows.Scan(&name, &protoBytes); err != nil {
+		var protoBytes, specBytes []byte
+		if err := rows.Scan(&name, &protoBytes, &specBytes); err != nil {
 			return nil, "", fmt.Errorf("scanning actor row: %w", err)
 		}
 		a := &ateapi.Actor{}
 		if err := unmarshalRow(protoBytes, a, "actor", atespace, name); err != nil {
+			return nil, "", err
+		}
+		if err := unmarshalActorSpec(specBytes, a); err != nil {
 			return nil, "", err
 		}
 		result = append(result, a)
@@ -265,7 +364,7 @@ func (p *Persistence) listActorsGlobal(ctx context.Context, pageSize int32, page
 	}
 
 	rows, err := p.pool.Query(ctx, `
-		SELECT atespace, name, proto FROM actors
+		SELECT atespace, name, proto, spec FROM actors
 		WHERE $1::text IS NULL OR (atespace, name) > ($1, $2)
 		ORDER BY atespace, name
 		LIMIT $3`, lastAtespace, lastName, int64(pageSize)+1)
@@ -279,12 +378,15 @@ func (p *Persistence) listActorsGlobal(ctx context.Context, pageSize int32, page
 	var result []*ateapi.Actor
 	for rows.Next() {
 		var k key
-		var protoBytes []byte
-		if err := rows.Scan(&k.atespace, &k.name, &protoBytes); err != nil {
+		var protoBytes, specBytes []byte
+		if err := rows.Scan(&k.atespace, &k.name, &protoBytes, &specBytes); err != nil {
 			return nil, "", fmt.Errorf("scanning actor row: %w", err)
 		}
 		a := &ateapi.Actor{}
 		if err := unmarshalRow(protoBytes, a, "actor", k.atespace, k.name); err != nil {
+			return nil, "", err
+		}
+		if err := unmarshalActorSpec(specBytes, a); err != nil {
 			return nil, "", err
 		}
 		result = append(result, a)

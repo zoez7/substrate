@@ -80,6 +80,10 @@ type Interface interface {
 	// Fetches an actor by reference. Returns ErrNotFound if missing.
 	GetActor(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error)
 
+	// GetActorWithoutSpec fetches an actor without loading its inline spec column.
+	// Used by hot paths that only inspect metadata and status.
+	GetActorWithoutSpec(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error)
+
 	// Lists actors in the given atespace (scoped scan), or across ALL atespaces if atespace is
 	// empty.
 	ListActors(ctx context.Context, atespace string, opts ListOptions) (ListResponse[*ateapi.Actor], error)
@@ -104,6 +108,10 @@ type Interface interface {
 	// are not checked here; the service layer enforces them via declarative
 	// validation before the write.
 	UpdateActor(ctx context.Context, actorRef resources.ActorRef, precondition Precondition, mutate func(toUpdate *ateapi.Actor) error) (*ateapi.Actor, error)
+
+	// UpdateActorStatus updates an actor without reading or writing the spec column.
+	// Callers must not read or mutate toUpdate.Spec.
+	UpdateActorStatus(ctx context.Context, actorRef resources.ActorRef, precondition Precondition, mutate func(toUpdate *ateapi.Actor) error) (*ateapi.Actor, error)
 
 	// MarkActorForDeletion initiates the deletion of an actor. It sets
 	// metadata.delete_time if unset and applies mutate, if non-nil, so callers can

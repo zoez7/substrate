@@ -164,3 +164,47 @@ func TestUpdateActor_DiscardsMetadataEdits(t *testing.T) {
 			return s.GetActor(ctx, ref)
 		})
 }
+
+func TestActorSpecColumnRoundTrip(t *testing.T) {
+	s := setupPostgresPersistence(t)
+	ctx := t.Context()
+	createTestAtespace(t, s, "team-a")
+	ref := resources.ActorRef{Atespace: "team-a", Name: "self-contained-1"}
+	spec := &ateapi.ActorSpec{
+		Containers: []*ateapi.Container{{Name: "main", Image: "img@sha256:0000000000000000000000000000000000000000000000000000000000000000"}},
+		Resources:  &ateapi.ResourceRequirements{Limits: &ateapi.Resources{CpuMillicores: 1000, MemoryBytes: 1 << 30}},
+	}
+	created, err := s.CreateActor(ctx, &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: ref.Atespace, Name: ref.Name},
+		Spec:     spec,
+		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
+	})
+	if err != nil {
+		t.Fatalf("CreateActor failed: %v", err)
+	}
+	if created.GetSpec() == nil {
+		t.Fatal("CreateActor returned nil Spec")
+	}
+	got, err := s.GetActor(ctx, ref)
+	if err != nil || got.GetSpec() == nil {
+		t.Fatalf("GetActor = (%v, %v), want non-nil Spec", got, err)
+	}
+	noSpec, err := s.GetActorWithoutSpec(ctx, ref)
+	if err != nil || noSpec.GetSpec() != nil {
+		t.Fatalf("GetActorWithoutSpec = (%v, %v), want nil Spec", noSpec, err)
+	}
+	if _, err := s.UpdateActorStatus(ctx, ref, store.PreconditionFrom(got), func(a *ateapi.Actor) error {
+		a.Status.State = ateapi.ActorState_ACTOR_STATE_RUNNING
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateActorStatus failed: %v", err)
+	}
+	listed, err := s.ListActors(ctx, "", store.ListOptions{PageSize: 10})
+	if err != nil || len(listed.Items) != 1 || listed.Items[0].GetSpec() == nil {
+		t.Fatalf("ListActors = (%v, %v), want 1 item with Spec", listed, err)
+	}
+	deleted, err := s.DeleteActor(ctx, ref, store.PreconditionFrom(listed.Items[0]))
+	if err != nil || deleted.GetSpec() == nil {
+		t.Fatalf("DeleteActor = (%v, %v), want non-nil Spec", deleted, err)
+	}
+}

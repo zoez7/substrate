@@ -104,8 +104,12 @@ func TestActorsTablePartitionable(t *testing.T) {
 
 // globalList is the statement that lists table across every atespace.
 func globalList(table string) string {
+	cols := "atespace, name, proto"
+	if table == "actors" {
+		cols = "atespace, name, proto, spec"
+	}
 	return normalizeSQL(`
-		SELECT atespace, name, proto FROM ` + table + `
+		SELECT ` + cols + ` FROM ` + table + `
 		WHERE $1::text IS NULL OR (atespace, name) > ($1, $2)
 		ORDER BY atespace, name
 		LIMIT $3`)
@@ -113,7 +117,7 @@ func globalList(table string) string {
 
 // scopedActorList is the statement that lists one atespace's actors.
 var scopedActorList = normalizeSQL(`
-	SELECT name, proto FROM actors
+	SELECT name, proto, spec FROM actors
 	WHERE atespace = $1 AND ($2::text IS NULL OR name > $2)
 	ORDER BY name
 	LIMIT $3`)

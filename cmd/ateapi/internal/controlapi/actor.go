@@ -246,6 +246,14 @@ func (s *ServiceImpl) GetActor(ctx context.Context, actorRef resources.ActorRef)
 	return s.store.GetActor(ctx, actorRef)
 }
 
+func (s *ServiceImpl) GetActorWithoutSpec(ctx context.Context, actorRef resources.ActorRef) (*ateapi.Actor, error) {
+	return s.store.GetActorWithoutSpec(ctx, actorRef)
+}
+
+func (s *ServiceImpl) UpdateActorStatus(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition, mutate func(*ateapi.Actor) error) (*ateapi.Actor, error) {
+	return s.store.UpdateActorStatus(ctx, actorRef, precondition, mutate)
+}
+
 func (s *RPCService) ListActors(ctx context.Context, req *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
 	if errs := apivalidation.ValidateListActorsRequest(ctx, s.gates, req); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)

@@ -107,6 +107,7 @@ func (w *ActorWorkflow) SuspendActor(ctx context.Context, actorRef resources.Act
 	if err != nil {
 		return nil, err
 	}
+	loadedSpec := actor.Spec
 	// A SUSPENDED actor has nothing left to do, whatever the mode and wherever
 	// its snapshot is: atelet uploads a node-local snapshot in the background.
 	// These successes report no pool, and cannot: the previous attempt
@@ -135,6 +136,7 @@ func (w *ActorWorkflow) SuspendActor(ctx context.Context, actorRef resources.Act
 	if finalized, err = w.ensureSuspendedFinalized(leaseCtx, actorRef, mode, ateletState); err != nil {
 		return nil, err
 	}
+	finalized.Spec = loadedSpec
 	actor = finalized
 	return actor, nil
 }
@@ -185,7 +187,7 @@ func (w *ActorWorkflow) ensureMarkedSuspending(ctx context.Context, actorRef res
 	if err != nil {
 		return nil, err
 	}
-	storedActor, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
+	storedActor, err := w.store.UpdateActorStatus(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
 		toUpdate.Status.State = ateapi.ActorState_ACTOR_STATE_SUSPENDING
 		// Increment last_assigned_generation for the new Suspend request and create
 		// a snapshot for that generation with a pending durable copy. Both modes
@@ -350,7 +352,7 @@ func (w *ActorWorkflow) ensureSuspendedFinalized(ctx context.Context, actorRef r
 	}()
 
 	t := time.Now()
-	latestActor, err := w.store.GetActor(ctx, actorRef)
+	latestActor, err := w.store.GetActorWithoutSpec(ctx, actorRef)
 	dGetActor = time.Since(t)
 	if err != nil {
 		return nil, err
