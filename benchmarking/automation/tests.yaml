@@ -854,3 +854,126 @@ tests:
       - "50"
       - "--ladder"
       - "50:2m@20,50:2m@50"
+
+  # Self-contained actor vs template-backed actor Stage 2 Isolate comparisons (4KB spec).
+  - name: ateapi_cold_resume_pause_fake_2cpu_shared_4kb
+    type: locust
+    description: "Isolate 2-CPU ladder: 1 shared ActorTemplate (4KB spec) + 1000 actors"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 23m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "3"
+    runnerMemory: "2Gi"
+    isolate:
+      delay: 150ms
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+    flags:
+      - "--actor-spec-mode"
+      - "shared_template"
+      - "--actor-spec-bytes"
+      - "4096"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:3m@100,1000:3m@200,1000:3m@400,1000:3m@600,1000:3m@800,1000:3m@1000,1000:3m@1500"
+
+  - name: ateapi_cold_resume_pause_fake_2cpu_per_actor_tmpl_4kb
+    type: locust
+    description: "Isolate 2-CPU ladder: 1000 per-actor ActorTemplates (golden disabled, 4KB spec) + 1000 actors"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 23m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "3"
+    runnerMemory: "2Gi"
+    isolate:
+      delay: 150ms
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+    flags:
+      - "--actor-spec-mode"
+      - "per_actor_template"
+      - "--actor-spec-bytes"
+      - "4096"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:3m@100,1000:3m@200,1000:3m@400,1000:3m@600,1000:3m@800,1000:3m@1000,1000:3m@1500"
+
+  - name: ateapi_cold_resume_pause_fake_2cpu_self_contained_4kb
+    type: locust
+    description: "Isolate 2-CPU ladder: 1000 self-contained actors (4KB spec, separate column)"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 23m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "3"
+    runnerMemory: "2Gi"
+    isolate:
+      delay: 150ms
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+    flags:
+      - "--actor-spec-mode"
+      - "self_contained"
+      - "--actor-spec-bytes"
+      - "4096"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:3m@100,1000:3m@200,1000:3m@400,1000:3m@600,1000:3m@800,1000:3m@1000,1000:3m@1500"
+
+  - name: ateapi_cold_resume_pause_fake_smoke_self_contained_4kb
+    type: locust
+    description: "Isolate smoke: 50 self-contained actors (4KB spec, separate column)"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 6m
+    users: 50
+    workerCount: 2
+    actorCPU: "10m"
+    isolate:
+      delay: 150ms
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+    flags:
+      - "--actor-spec-mode"
+      - "self_contained"
+      - "--actor-spec-bytes"
+      - "4096"
+      - "--ladder-spawn-rate"
+      - "50"
+      - "--ladder"
+      - "50:2m@20,50:2m@50"

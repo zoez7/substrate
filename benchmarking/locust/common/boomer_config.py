@@ -88,6 +88,8 @@ _FLAGS = {
     "--actor-deadline": float,
     "--target-rps": float,
     "--burst-size": int,
+    "--actor-spec-mode": str,
+    "--actor-spec-bytes": int,
 }
 
 

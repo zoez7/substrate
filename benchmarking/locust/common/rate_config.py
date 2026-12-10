@@ -47,3 +47,27 @@ def add_rate_arguments(parser: LocustArgumentParser) -> None:
         ),
         include_in_web_ui=True,
     )
+    parser.add_argument(
+        "--actor-spec-mode",
+        type=str,
+        default="",
+        env_var="LOCUST_ACTOR_SPEC_MODE",
+        help=(
+            "For resumepaused only: actor spec storage mode to benchmark "
+            "(shared_template, per_actor_template, or self_contained). "
+            "Empty keeps the default glutton template."
+        ),
+        include_in_web_ui=True,
+    )
+    parser.add_argument(
+        "--actor-spec-bytes",
+        type=int,
+        default=0,
+        env_var="LOCUST_ACTOR_SPEC_BYTES",
+        help=(
+            "For resumepaused only: target serialized ActorSpec size in bytes "
+            "(padded with realistic high-entropy env vars). 0 leaves the base "
+            "template unchanged."
+        ),
+        include_in_web_ui=True,
+    )
