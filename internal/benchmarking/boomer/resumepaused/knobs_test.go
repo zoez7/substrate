@@ -36,10 +36,15 @@ func TestKnobsCodec(t *testing.T) {
 		t.Errorf("decoded = %+v, want %+v", got, want)
 	}
 	for name, bad := range map[string]string{
-		"negative target_rps":      `{"target_rps": -1}`,
-		"negative burst_size":      `{"target_rps": 10, "burst_size": -1}`,
-		"burst_size without rate":  `{"burst_size": 10}`,
-		"burst_size with zero rps": `{"target_rps": 0, "burst_size": 10}`,
+		"negative target_rps":            `{"target_rps": -1}`,
+		"negative burst_size":            `{"target_rps": 10, "burst_size": -1}`,
+		"burst_size without rate":        `{"burst_size": 10}`,
+		"burst_size with zero rps":       `{"target_rps": 0, "burst_size": 10}`,
+		"dormant_actor_pct out of range": `{"dormant_actor_pct": 101, "dormant_actor_prefix": "cold-", "dormant_actor_count": 10}`,
+		"dormant_actor_pct without pool": `{"dormant_actor_pct": 10}`,
+		"negative dormant_actor_count":   `{"dormant_actor_count": -1}`,
+		"invalid actor_spec_mode":        `{"actor_spec_mode": "bogus"}`,
+		"negative actor_spec_bytes":      `{"actor_spec_bytes": -1}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, _, err := h.Apply([]byte(bad)); err == nil {

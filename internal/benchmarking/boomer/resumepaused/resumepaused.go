@@ -27,8 +27,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"sync"
@@ -48,6 +50,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const userClass = "ResumePausedUser"
@@ -66,6 +69,12 @@ func init() {
 // populates target_rps and burst_size from the --target-rps and --burst-size
 // locust flags (common/rate_config.py), and a ladder step's @rps suffix
 // updates target_rps.
+const (
+	actorSpecModeSharedTemplate   = "shared_template"
+	actorSpecModePerActorTemplate = "per_actor_template"
+	actorSpecModeSelfContained    = "self_contained"
+)
+
 type knobs struct {
 	// TargetRPS is the cold resumes per second this worker paces to; zero
 	// means unpaced.
@@ -74,6 +83,20 @@ type knobs struct {
 	// this many users every BurstSize/TargetRPS seconds instead of spacing
 	// them one by one. Zero paces smoothly.
 	BurstSize int `json:"burst_size"`
+	// ActorSpecMode selects how actors carry their spec:
+	// "" or "shared_template" (default), "per_actor_template", or "self_contained".
+	ActorSpecMode string `json:"actor_spec_mode"`
+	// ActorSpecBytes pads the ActorSpec / ActorTemplate with realistic
+	// high-entropy env vars up to this serialized byte size when > 0.
+	ActorSpecBytes int `json:"actor_spec_bytes"`
+	// DormantActorPct is the percentage (0-100) of cycles that wake a random
+	// pre-seeded dormant actor instead of the user's own actor. Requires
+	// DormantActorPrefix and DormantActorCount.
+	DormantActorPct int `json:"dormant_actor_pct"`
+	// DormantActorPrefix and DormantActorCount name the pre-seeded dormant actor
+	// pool (<prefix><09d index>) sampled when DormantActorPct > 0.
+	DormantActorPrefix string `json:"dormant_actor_prefix"`
+	DormantActorCount  int    `json:"dormant_actor_count"`
 }
 
 var knobsCodec = dynconfig.Typed[knobs]{
@@ -86,6 +109,23 @@ var knobsCodec = dynconfig.Typed[knobs]{
 		}
 		if k.BurstSize > 0 && k.TargetRPS <= 0 {
 			return fmt.Errorf("burst_size (%d) requires target_rps > 0", k.BurstSize)
+		}
+		switch k.ActorSpecMode {
+		case "", actorSpecModeSharedTemplate, actorSpecModePerActorTemplate, actorSpecModeSelfContained:
+		default:
+			return fmt.Errorf("invalid actor_spec_mode %q", k.ActorSpecMode)
+		}
+		if k.ActorSpecBytes < 0 {
+			return fmt.Errorf("actor_spec_bytes cannot be negative: %d", k.ActorSpecBytes)
+		}
+		if k.DormantActorPct < 0 || k.DormantActorPct > 100 {
+			return fmt.Errorf("dormant_actor_pct must be in [0, 100]: %d", k.DormantActorPct)
+		}
+		if k.DormantActorCount < 0 {
+			return fmt.Errorf("dormant_actor_count cannot be negative: %d", k.DormantActorCount)
+		}
+		if k.DormantActorPct > 0 && (k.DormantActorPrefix == "" || k.DormantActorCount == 0) {
+			return fmt.Errorf("dormant_actor_pct (%d) requires dormant_actor_prefix and dormant_actor_count > 0", k.DormantActorPct)
 		}
 		return nil
 	},
@@ -112,9 +152,19 @@ type runtime struct {
 	// never reuses a goroutine ID, so the entry of a user boomer stopped is
 	// never looked up again; its actor stays paused until shutdown.
 	users sync.Map // goroutineID -> actor name
-	// actorsMu guards actors, every actor that may exist, for shutdown.
-	actorsMu sync.Mutex
-	actors   map[string]struct{}
+	// actorsMu guards actors and templates, every resource created by this run, for shutdown.
+	actorsMu  sync.Mutex
+	actors    map[string]struct{}
+	templates map[string]struct{}
+	// actorSpecMode, actorSpecBytes, baseTemplate, and sharedTemplateRef are
+	// fixed at start() from the initial knobs.
+	actorSpecMode     string
+	actorSpecBytes    int
+	baseTemplate      *ateapi.ActorTemplate
+	sharedTemplateRef *ateapi.ObjectRef
+	// dormantLocks prevents concurrent users in the same worker from colliding on
+	// the same pre-seeded dormant actor.
+	dormantLocks [4096]sync.Mutex
 	// limiter paces the resumes of every user when burst_size is 0. Its
 	// burst of 1 spaces them evenly: Wait hands each caller the next slot
 	// rather than releasing a second's budget at once.
@@ -152,15 +202,17 @@ type runtime struct {
 func newRuntime(cfg *userclass.Config) *runtime {
 	cycleCtx, cancelCycles := context.WithCancel(context.Background())
 	return &runtime{
-		cfg:            cfg,
-		actors:         map[string]struct{}{},
-		limiter:        rate.NewLimiter(rate.Inf, 1),
-		retryBackoff:   time.Second,
-		setupRetryWait: time.Second,
-		cycleCtx:       cycleCtx,
-		cancelCycles:   cancelCycles,
-		recordSuccess:  bmetrics.RecordSuccess,
-		recordFailure:  bmetrics.RecordFailure,
+		cfg:               cfg,
+		actors:            map[string]struct{}{},
+		templates:         map[string]struct{}{},
+		sharedTemplateRef: &ateapi.ObjectRef{Atespace: templateAtespace, Name: templateName},
+		limiter:           rate.NewLimiter(rate.Inf, 1),
+		retryBackoff:      time.Second,
+		setupRetryWait:    time.Second,
+		cycleCtx:          cycleCtx,
+		cancelCycles:      cancelCycles,
+		recordSuccess:     bmetrics.RecordSuccess,
+		recordFailure:     bmetrics.RecordFailure,
 	}
 }
 
@@ -177,10 +229,38 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-// start ensures the atespace every actor is created in.
+// start ensures the atespace every actor is created in and, when an
+// actor_spec_mode or actor_spec_bytes is set, loads the base template and
+// creates any shared template needed for the run.
 func (r *runtime) start(ctx context.Context) error {
 	if err := r.ensureAtespace(ctx); err != nil {
 		return fmt.Errorf("while ensuring atespace %s: %w", r.cfg.Atespace, err)
+	}
+	if r.cfg.Dyn != nil {
+		k := dynconfig.Get[knobs](r.cfg.Dyn)
+		r.actorSpecMode = k.ActorSpecMode
+		r.actorSpecBytes = k.ActorSpecBytes
+	}
+	if r.actorSpecMode == "" && r.actorSpecBytes == 0 {
+		return nil
+	}
+	tmpl, err := r.cfg.APIStub.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
+		ActorTemplate: &ateapi.ObjectRef{Atespace: templateAtespace, Name: templateName},
+	})
+	if err != nil {
+		return fmt.Errorf("while fetching base template %s/%s: %w", templateAtespace, templateName, err)
+	}
+	r.baseTemplate = tmpl
+	if r.actorSpecMode == "" || r.actorSpecMode == actorSpecModeSharedTemplate {
+		if r.actorSpecBytes > 0 {
+			sharedName := "rp-shared-" + uuid.NewString()[:8]
+			sharedTmpl := buildBenchmarkTemplate(r.baseTemplate, r.cfg.Atespace, sharedName, r.actorSpecBytes)
+			if err := r.createTemplate(ctx, sharedTmpl); err != nil {
+				return fmt.Errorf("while creating shared template %s: %w", sharedName, err)
+			}
+			r.trackTemplate(sharedName)
+			r.sharedTemplateRef = &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: sharedName}
+		}
 	}
 	return nil
 }
@@ -239,23 +319,146 @@ func (r *runtime) untrack(name string) {
 	delete(r.actors, name)
 }
 
-// The template every actor is created from.
+func (r *runtime) trackTemplate(name string) {
+	r.actorsMu.Lock()
+	defer r.actorsMu.Unlock()
+	r.templates[name] = struct{}{}
+}
+
+// The template every actor is created from by default.
 const (
 	templateName     = "glutton"
 	templateAtespace = "benchmark-workloads"
 )
 
-// create creates one actor from the template.
+// create creates one actor according to the configured actor_spec_mode.
 func (r *runtime) create(ctx context.Context, name string) error {
-	return r.call(ctx, "CreateActor", func(ctx context.Context, trailer grpc.CallOption) error {
-		_, err := r.cfg.APIStub.CreateActor(ctx, &ateapi.CreateActorRequest{
-			Actor: &ateapi.Actor{
-				Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: name},
-				ActorTemplate: &ateapi.ObjectRef{Atespace: templateAtespace, Name: templateName},
-			},
+	switch r.actorSpecMode {
+	case actorSpecModePerActorTemplate:
+		tmplName := "tmpl-" + name
+		tmpl := buildBenchmarkTemplate(r.baseTemplate, r.cfg.Atespace, tmplName, r.actorSpecBytes)
+		if err := r.createTemplate(ctx, tmpl); err != nil {
+			return err
+		}
+		r.trackTemplate(tmplName)
+		return r.call(ctx, "CreateActor", func(ctx context.Context, trailer grpc.CallOption) error {
+			_, err := r.cfg.APIStub.CreateActor(ctx, &ateapi.CreateActorRequest{
+				Actor: &ateapi.Actor{
+					Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: name},
+					ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tmplName},
+				},
+			}, trailer)
+			return err
+		})
+
+	case actorSpecModeSelfContained:
+		spec := buildBenchmarkSpec(r.baseTemplate, name, r.actorSpecBytes)
+		return r.call(ctx, "CreateActor", func(ctx context.Context, trailer grpc.CallOption) error {
+			_, err := r.cfg.APIStub.CreateActor(ctx, &ateapi.CreateActorRequest{
+				Actor: &ateapi.Actor{
+					Metadata:       &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: name},
+					WorkerSelector: proto.CloneOf(r.baseTemplate.GetWorkerSelector()),
+					Spec:           spec,
+				},
+			}, trailer)
+			return err
+		})
+
+	default:
+		return r.call(ctx, "CreateActor", func(ctx context.Context, trailer grpc.CallOption) error {
+			_, err := r.cfg.APIStub.CreateActor(ctx, &ateapi.CreateActorRequest{
+				Actor: &ateapi.Actor{
+					Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: name},
+					ActorTemplate: r.sharedTemplateRef,
+				},
+			}, trailer)
+			return err
+		})
+	}
+}
+
+func (r *runtime) createTemplate(ctx context.Context, tmpl *ateapi.ActorTemplate) error {
+	return r.call(ctx, "CreateActorTemplate", func(ctx context.Context, trailer grpc.CallOption) error {
+		_, err := r.cfg.APIStub.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{
+			ActorTemplate: tmpl,
 		}, trailer)
 		return err
 	})
+}
+
+func buildBenchmarkSpec(base *ateapi.ActorTemplate, seedKey string, targetBytes int) *ateapi.ActorSpec {
+	spec := &ateapi.ActorSpec{
+		Containers: cloneSlice(base.GetContainers()),
+		Volumes:    cloneSlice(base.GetVolumes()),
+		SnapshotConfig: &ateapi.SnapshotConfig{
+			GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{
+				Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED,
+			},
+		},
+		Resources: proto.CloneOf(base.GetResources()),
+	}
+	if base.GetSnapshotConfig() != nil {
+		sc := proto.CloneOf(base.GetSnapshotConfig())
+		sc.GoldenSnapshotConfig = &ateapi.GoldenSnapshotConfig{
+			Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED,
+		}
+		spec.SnapshotConfig = sc
+	}
+	padContainersToTarget(spec.Containers, seedKey, targetBytes, func() int { return proto.Size(spec) })
+	return spec
+}
+
+func buildBenchmarkTemplate(base *ateapi.ActorTemplate, atespace, name string, targetBytes int) *ateapi.ActorTemplate {
+	spec := buildBenchmarkSpec(base, name, targetBytes)
+	return &ateapi.ActorTemplate{
+		Metadata:       &ateapi.ResourceMetadata{Atespace: atespace, Name: name},
+		WorkerSelector: proto.CloneOf(base.GetWorkerSelector()),
+		Containers:     spec.Containers,
+		Volumes:        spec.Volumes,
+		SnapshotConfig: spec.SnapshotConfig,
+		Resources:      spec.Resources,
+	}
+}
+
+func cloneSlice[T proto.Message](in []T) []T {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]T, len(in))
+	for i, m := range in {
+		out[i] = proto.CloneOf(m)
+	}
+	return out
+}
+
+// padContainersToTarget appends realistic high-entropy env vars to containers[0]
+// until sizeFn() reaches targetBytes, keeping within Container.env maxItems (32).
+func padContainersToTarget(containers []*ateapi.Container, seedKey string, targetBytes int, sizeFn func() int) {
+	if targetBytes <= 0 || len(containers) == 0 {
+		return
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seedKey))
+	rng := rand.New(rand.NewPCG(h.Sum64(), uint64(targetBytes)))
+	randHex := func(n int) string {
+		const hexChars = "0123456789abcdef"
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = hexChars[rng.IntN(len(hexChars))]
+		}
+		return string(b)
+	}
+
+	c := containers[0]
+	const maxEnvItems = 32
+	for idx := 0; sizeFn() < targetBytes && len(c.Env) < maxEnvItems; idx++ {
+		remaining := targetBytes - sizeFn()
+		valLen := min(max(remaining-20, 64), 512)
+		c.Env = append(c.Env, &ateapi.EnvVar{
+			Name:  fmt.Sprintf("BENCH_CFG_%02d", idx),
+			Value: randHex(valLen),
+		})
+	}
 }
 
 // warm makes a new actor cold: a first resume, then a pause.
@@ -268,7 +471,11 @@ func (r *runtime) warm(ctx context.Context, name string) error {
 
 // cycle is one paced cold resume of the user's actor, then the pause that
 // makes it cold again. Only the resume is paced, so the target rate is cold
-// resumes per second.
+// resumes per second. When dormant_actor_pct > 0, that percentage of cycles
+// instead wakes a random pre-seeded dormant actor, whose rows PostgreSQL
+// has likely not cached, and records it as ResumeActorDormant and
+// SuspendActorAsyncDormant. A seeded actor has no snapshot, so its first
+// resume boots it.
 func (r *runtime) cycle(name string) {
 	ctx := r.cycleCtx
 	r.pace(ctx)
@@ -276,14 +483,37 @@ func (r *runtime) cycle(name string) {
 		return
 	}
 	defer r.cycles.Done()
-	err := r.resume(ctx, "ResumeActorCold", name)
+
+	target := name
+	resumeMetric := "ResumeActorCold"
+	pauseSuffix := ""
+	var unlock func()
+
+	if r.cfg.Dyn != nil {
+		if k := dynconfig.Get[knobs](r.cfg.Dyn); k.DormantActorPct > 0 && k.DormantActorCount > 0 && k.DormantActorPrefix != "" {
+			if rand.IntN(100) < k.DormantActorPct {
+				idx := rand.IntN(k.DormantActorCount)
+				mu := &r.dormantLocks[idx%len(r.dormantLocks)]
+				mu.Lock()
+				unlock = mu.Unlock
+				target = fmt.Sprintf("%s%09d", k.DormantActorPrefix, idx)
+				resumeMetric = "ResumeActorDormant"
+				pauseSuffix = "Dormant"
+			}
+		}
+	}
+	if unlock != nil {
+		defer unlock()
+	}
+
+	err := r.resume(ctx, resumeMetric, target)
 	if err == nil {
-		err = r.pause(ctx, "", name)
+		err = r.pause(ctx, pauseSuffix, target)
 	}
 	if err != nil {
 		// The actor may have been left running. Pausing it again makes it
 		// cold for the next cycle.
-		r.recover(ctx, name)
+		r.recover(ctx, target)
 	}
 }
 
@@ -434,6 +664,8 @@ func (r *runtime) shutdown(ctx context.Context) {
 	r.actorsMu.Lock()
 	names := slices.Collect(maps.Keys(r.actors))
 	r.actors = map[string]struct{}{}
+	tmplNames := slices.Collect(maps.Keys(r.templates))
+	r.templates = map[string]struct{}{}
 	r.actorsMu.Unlock()
 
 	const parallelism = 16
@@ -459,6 +691,21 @@ func (r *runtime) shutdown(ctx context.Context) {
 		slog.Warn("resumepaused: actors left behind after shutdown",
 			slog.Int("count", left), slog.String("atespace", r.cfg.Atespace))
 	}
+	for _, tmplName := range tmplNames {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			_ = r.call(ctx, "DeleteActorTemplate", func(ctx context.Context, trailer grpc.CallOption) error {
+				_, err := r.cfg.APIStub.DeleteActorTemplate(ctx, &ateapi.DeleteActorTemplateRequest{
+					ActorTemplate: r.ref(tmplName),
+				}, trailer)
+				return err
+			})
+		}()
+	}
+	wg.Wait()
 }
 
 // delete deletes an actor, retrying while another operation holds its lease.
