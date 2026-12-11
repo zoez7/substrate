@@ -45,10 +45,10 @@ func TestActorsTablePartitionable(t *testing.T) {
 	// by definition, under each partition key.
 	spansPartitions := map[string][]string{
 		// A global list walks every atespace.
-		"atespace": {globalList("actors"), globalList("actor_templates"), globalList("tags"), globalList("external_volumes")},
+		"atespace": {normalizeSQL(listActorsGlobalSQL), globalList("actor_templates"), globalList("tags"), globalList("external_volumes")},
 		// A global list walks every name, and a list within one atespace
 		// spans every name hash.
-		"name": {globalList("actors"), scopedActorList},
+		"name": {normalizeSQL(listActorsGlobalSQL), normalizeSQL(listActorsScopedSQL)},
 	}
 
 	t.Run("by atespace", func(t *testing.T) {
@@ -110,13 +110,6 @@ func globalList(table string) string {
 		ORDER BY atespace, name
 		LIMIT $3`)
 }
-
-// scopedActorList is the statement that lists one atespace's actors.
-var scopedActorList = normalizeSQL(`
-	SELECT name, proto FROM actors
-	WHERE atespace = $1 AND ($2::text IS NULL OR name > $2)
-	ORDER BY name
-	LIMIT $3`)
 
 // runContractSuitePartitioned runs the store contract suite with tables
 // partitioned on key and fails on any statement, other than the allowed

@@ -72,6 +72,68 @@ func TestUpdateActor_ConcurrentWriteReturnsConflict(t *testing.T) {
 	}
 }
 
+// TestUpdateActor_WritesActorsRowOnlyWhenSpecChanges reads the version column
+// of each of an Actor's rows to see which ones an update wrote.
+func TestUpdateActor_WritesActorsRowOnlyWhenSpecChanges(t *testing.T) {
+	s := setupPostgresPersistence(t)
+	ctx := t.Context()
+	createTestAtespace(t, s, "team-a")
+	actor, err := s.CreateActor(ctx, &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor-a"},
+		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
+	})
+	if err != nil {
+		t.Fatalf("CreateActor failed: %v", err)
+	}
+	ref := resources.ActorRefFromActor(actor)
+
+	for _, step := range []struct {
+		name                         string
+		mutate                       func(*ateapi.Actor)
+		wantActorsRow, wantStatusRow int64
+	}{
+		{"status change", func(a *ateapi.Actor) { a.Status.State = ateapi.ActorState_ACTOR_STATE_RUNNING }, 1, 2},
+		{"spec change", func(a *ateapi.Actor) {
+			a.WorkerSelector = &ateapi.Selector{MatchLabels: map[string]string{"tier": "paid"}}
+		}, 3, 3},
+		{"no change", func(*ateapi.Actor) {}, 3, 4},
+	} {
+		actor, err = s.UpdateActor(ctx, ref, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
+			step.mutate(toUpdate)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s: UpdateActor failed: %v", step.name, err)
+		}
+		if got := actor.GetMetadata().GetVersion(); got != step.wantStatusRow {
+			t.Errorf("%s: returned version = %d, want %d", step.name, got, step.wantStatusRow)
+		}
+		var actorsRow, statusRow int64
+		if err := s.pool.QueryRow(ctx, `
+			SELECT a.version, s.version
+			FROM actors a
+			JOIN actor_statuses s ON s.atespace = a.atespace AND s.actor_name = a.name
+			WHERE a.atespace = $1 AND a.name = $2`, ref.Atespace, ref.Name).Scan(&actorsRow, &statusRow); err != nil {
+			t.Fatalf("%s: reading row versions: %v", step.name, err)
+		}
+		if actorsRow != step.wantActorsRow || statusRow != step.wantStatusRow {
+			t.Errorf("%s: row versions (actors, actor_statuses) = (%d, %d), want (%d, %d)",
+				step.name, actorsRow, statusRow, step.wantActorsRow, step.wantStatusRow)
+		}
+	}
+
+	stored, err := s.GetActor(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetActor failed: %v", err)
+	}
+	if got := stored.GetWorkerSelector().GetMatchLabels()["tier"]; got != "paid" {
+		t.Errorf("worker selector tier = %q, want paid", got)
+	}
+	if got := stored.GetStatus().GetState(); got != ateapi.ActorState_ACTOR_STATE_RUNNING {
+		t.Errorf("state = %v, want RUNNING", got)
+	}
+}
+
 // TestCreateActor_MissingAtespace_FailedPrecondition exercises the
 // foreign-key race the doc calls out: CreateActor rejects an actor whose
 // atespace doesn't exist (including a concurrently-deleted one), with the
