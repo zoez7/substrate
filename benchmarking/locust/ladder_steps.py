@@ -137,12 +137,21 @@ def summarize(prom: str, s: dict[str, Any]) -> dict[str, Any]:
         prom,
         f'sum by (pod) (increase(container_cpu_usage_seconds_total{{namespace="ate-system",container="ate-api-server"}}[{d}]))/{secs}',
         b, "pod")
+    resumes = q(f"sum(increase({req % ('ResumeActorCold', 'success')}[{d}]))")
+    dormant_resumes = q(f"sum(increase({req % ('ResumeActorDormant', 'success')}[{d}]))")
+    cycles = (resumes or 0) + (dormant_resumes or 0)
+    # pg_stat_wal covers the whole server, so this is every table's WAL.
+    wal_bytes = q(f"sum(increase(pg_stat_wal_bytes[{d}]))")
+
+    def row_updates(table: str) -> float | None:
+        n = q(f'sum(increase(pg_stat_user_tables_n_tup_upd{{datname="atepg",relname="{table}"}}[{d}]))')
+        return None if n is None else n / secs
     out = {
         "step": s["step"],
         "users": s["users"],
         "target_rps": s["target_rps"],
         "window": [a, b],
-        "resume_rps": q(f"sum(increase({req % ('ResumeActorCold', 'success')}[{d}]))/{secs}"),
+        "resume_rps": None if resumes is None else resumes / secs,
         "pause_rps": q(f"sum(increase({req % ('SuspendActorAsync', 'success')}[{d}]))/{secs}"),
         "failures": by_label(prom, f'sum by (name) (increase(locust_requests_total{{status="failure"}}[{d}]))', b, "name"),
         "resume_client_p50_ms": latency(client, "ResumeActorCold", ok, 0.5),
@@ -159,6 +168,13 @@ def summarize(prom: str, s: dict[str, Any]) -> dict[str, Any]:
         "resume_server_mean_ms": mean_ms(server, "ResumeActorCold", ""),
         "pause_client_mean_ms": mean_ms(client, "SuspendActorAsync", ok),
         "pause_server_mean_ms": mean_ms(server, "SuspendActorAsync", ""),
+        # The cycles on pre-seeded dormant actors (--dormant-actor-pct), kept
+        # apart from the users' own actors above.
+        "dormant_resume_rps": None if dormant_resumes is None else dormant_resumes / secs,
+        "dormant_resume_client_mean_ms": mean_ms(client, "ResumeActorDormant", ok),
+        "dormant_resume_server_mean_ms": mean_ms(server, "ResumeActorDormant", ""),
+        "dormant_resume_server_p99_ms": latency(server, "ResumeActorDormant", "", 0.99),
+        "dormant_pause_server_mean_ms": mean_ms(server, "SuspendActorAsyncDormant", ""),
         "ateapi_cores": q(cpu % ("ate-api-server", d, secs)),
         # Each replica's cores, busiest first.
         "ateapi_cores_per_replica": sorted(per_replica.values(), reverse=True),
@@ -172,6 +188,14 @@ def summarize(prom: str, s: dict[str, Any]) -> dict[str, Any]:
         "pg_commits_per_s": q(f'sum(increase(pg_stat_database_xact_commit{{datname="atepg"}}[{d}]))/{secs}'),
         "pg_lock_wait_conns": q(pg_conns % (',state="active",wait_event_type="Lock"', d)),
         "pg_walwrite_wait_conns": q(pg_conns % (',state="active",wait_event="WALWrite"', d)),
+        "pg_wal_bytes_per_s": None if wal_bytes is None else wal_bytes / secs,
+        # Per resume and suspend cycle, on the users' actors and the dormant
+        # ones together.
+        "pg_wal_bytes_per_cycle": None if wal_bytes is None or cycles == 0 else wal_bytes / cycles,
+        # Row updates per second. A status change should update
+        # actor_statuses only.
+        "pg_actors_row_updates_per_s": row_updates("actors"),
+        "pg_actor_statuses_row_updates_per_s": row_updates("actor_statuses"),
     }
     out.update(memory(prom, d, secs, b))
     return out

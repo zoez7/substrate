@@ -23,7 +23,9 @@ on their own tainted pools.
 """
 
 import json
+import os
 import re
+import tempfile
 from typing import Any
 
 from util import run, run_no_check
@@ -52,7 +54,14 @@ POSTGRES_DEFAULTS = {
     # Postgres settings as name=value, passed to the server as -c flags in
     # the restart stats makes, over postgresql.conf.
     "args": [],
+    # Suspended Actors to load into Postgres before the run, a mapping of
+    # POSTGRES_SEED_KNOBS, so that the run has more Actors than Postgres
+    # holds in memory. mode and actors are required. See seed_postgres.
+    "seed": None,
 }
+
+POSTGRES_SEED_KNOBS = {"mode", "actors", "templates", "specBytes", "prefix", "atespace"}
+POSTGRES_SEED_MODES = {"shared_template", "per_actor_template", "self_contained"}
 
 
 def config(block: dict[str, Any]) -> dict[str, Any]:
@@ -97,6 +106,22 @@ def validate(block: Any) -> None:
         raise ValueError(
             "controlPlane.postgres.args needs stats: true, whose Postgres restart applies them"
         )
+    seed = pg["seed"]
+    if seed is None:
+        return
+    _check_knobs("controlPlane.postgres.seed", seed, POSTGRES_SEED_KNOBS)
+    if seed.get("mode") not in POSTGRES_SEED_MODES:
+        raise ValueError(f"controlPlane.postgres.seed.mode must be one of {sorted(POSTGRES_SEED_MODES)}")
+    if not _is_positive_int(seed.get("actors")):
+        raise ValueError("controlPlane.postgres.seed.actors must be an int >= 1")
+    for knob in ("templates", "specBytes"):
+        if knob in seed and not _is_positive_int(seed[knob]):
+            raise ValueError(f"controlPlane.postgres.seed.{knob} must be an int >= 1")
+    if "templates" in seed and seed["mode"] != "per_actor_template":
+        raise ValueError("controlPlane.postgres.seed.templates is for mode per_actor_template")
+    for knob in ("prefix", "atespace"):
+        if knob in seed and not (isinstance(seed[knob], str) and seed[knob]):
+            raise ValueError(f"controlPlane.postgres.seed.{knob} must be a non-empty string")
 
 
 def _check_knobs(path: str, section: Any, allowed: set[str]) -> None:
@@ -147,6 +172,13 @@ def shape(cfg: dict[str, Any]) -> None:
     api, pg = cfg["apiServer"], cfg["postgres"]
     if pg["stats"]:
         enable_postgres_stats(pg["args"])
+    # After the restart above, under the run's Postgres settings.
+    if pg["seed"] is not None:
+        if "replicas" in api:
+            # Pause ate-api-server while seeding so background reconcilers
+            # do not scan half-loaded tables; resize_api_server scales it up.
+            _patch_and_wait("deployment", "ate-api-server", {"spec": {"replicas": 0}})
+        seed_postgres(pg["seed"])
     if "poolMaxConns" in api:
         set_pool_max_conns(api["poolMaxConns"])
     resize_api_server(api)
@@ -159,6 +191,32 @@ def shape(cfg: dict[str, Any]) -> None:
 
 
 POSTGRES_EXPORTER_IMAGE = "quay.io/prometheuscommunity/postgres-exporter:v0.17.1"
+
+# The exporter has no collector for pg_stat_wal, so the WAL written comes
+# from a query of its own, as pg_stat_wal_bytes and so on. pg_stat_wal covers
+# the whole server.
+EXPORTER_QUERIES_CONFIGMAP = "postgres-exporter-queries"
+EXPORTER_QUERIES_DIR = "/etc/postgres-exporter"
+EXPORTER_QUERIES = {
+    "pg_stat_wal": {
+        "query": "SELECT wal_records::float8 AS records, wal_fpi::float8 AS fpi, wal_bytes::float8 AS bytes FROM pg_stat_wal",
+        "metrics": [
+            {"records": {"usage": "COUNTER", "description": "WAL records generated"}},
+            {"fpi": {"usage": "COUNTER", "description": "WAL full page images generated"}},
+            {"bytes": {"usage": "COUNTER", "description": "WAL generated, in bytes"}},
+        ],
+    },
+}
+
+
+def exporter_queries_configmap() -> dict[str, Any]:
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": EXPORTER_QUERIES_CONFIGMAP, "namespace": NAMESPACE},
+        # JSON is YAML, which is what the exporter reads.
+        "data": {"queries.yaml": json.dumps(EXPORTER_QUERIES, indent=2)},
+    }
 
 
 def postgres_args(settings: list[str]) -> list[str]:
@@ -178,10 +236,14 @@ def enable_postgres_stats(settings: list[str]) -> None:
     """Load pg_stat_statements, apply settings, and add a postgres_exporter
     sidecar, which reaches the server over the pod's unix socket (trusted by
     pg_hba). One patch, thus one Postgres restart, before ateapi rolls."""
+    run(["kubectl", "apply", "-f", "-"], input=json.dumps(exporter_queries_configmap()), text=True)
     patch = {
         "spec": {
             "template": {
                 "spec": {
+                    "volumes": [
+                        {"name": "exporter-queries", "configMap": {"name": EXPORTER_QUERIES_CONFIGMAP}}
+                    ],
                     "containers": [
                         {
                             "name": "postgres",
@@ -191,7 +253,10 @@ def enable_postgres_stats(settings: list[str]) -> None:
                         {
                             "name": "postgres-exporter",
                             "image": POSTGRES_EXPORTER_IMAGE,
-                            "args": ["--collector.stat_statements"],
+                            "args": [
+                                "--collector.stat_statements",
+                                f"--extend.query-path={EXPORTER_QUERIES_DIR}/queries.yaml",
+                            ],
                             "env": [
                                 {
                                     "name": "DATA_SOURCE_NAME",
@@ -202,7 +267,8 @@ def enable_postgres_stats(settings: list[str]) -> None:
                             # such as metrics.
                             "ports": [{"name": "metrics", "containerPort": 9187}],
                             "volumeMounts": [
-                                {"name": "socket", "mountPath": "/var/run/postgresql"}
+                                {"name": "socket", "mountPath": "/var/run/postgresql"},
+                                {"name": "exporter-queries", "mountPath": EXPORTER_QUERIES_DIR},
                             ],
                             "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}},
                         },
@@ -262,6 +328,45 @@ def api_server_patch(api: dict[str, Any]) -> dict[str, Any]:
 
 def resize_api_server(api: dict[str, Any]) -> None:
     _patch_and_wait("deployment", "ate-api-server", api_server_patch(api))
+
+
+PGSEED_PACKAGE = "./cmd/ateapi/internal/benchseed/pgseed"
+PGSEED_FLAGS = {
+    "mode": "--mode",
+    "actors": "--actors",
+    "templates": "--templates",
+    "specBytes": "--spec-bytes",
+    "prefix": "--prefix",
+    "atespace": "--atespace",
+}
+
+
+def pgseed_args(seed: dict[str, Any]) -> list[str]:
+    """pgseed's flags for seed. A knob seed leaves out keeps pgseed's
+    default."""
+    return [f"{flag}={seed[knob]}" for knob, flag in PGSEED_FLAGS.items() if knob in seed]
+
+
+def seed_postgres(seed: dict[str, Any]) -> None:
+    """Load suspended Actors into Postgres with pgseed, built from this
+    checkout and run inside the Postgres pod over its unix socket. pgseed
+    writes the rows the checkout's ate-api-server would have stored, and
+    prints the table sizes and its checks of the seeded specs as one line of
+    JSON."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    with tempfile.TemporaryDirectory(prefix="substrate-pgseed-") as tmp:
+        binary = os.path.join(tmp, "pgseed")
+        run(["go", "build", "-o", binary, PGSEED_PACKAGE], cwd=repo_root,
+            env={**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64"})
+        run(["kubectl", "-n", NAMESPACE, "cp", binary, "postgres-0:/tmp/pgseed", "-c", "postgres"])
+    try:
+        run(["kubectl", "-n", NAMESPACE, "exec", "postgres-0", "-c", "postgres", "--",
+             "env", "GOMEMLIMIT=256MiB", "/tmp/pgseed",
+             "--dsn=host=/var/run/postgresql user=postgres dbname=atepg sslmode=disable",
+             *pgseed_args(seed)])
+    finally:
+        run_no_check(["kubectl", "-n", NAMESPACE, "exec", "postgres-0", "-c", "postgres", "--",
+                      "rm", "-f", "/tmp/pgseed"])
 
 
 def _patch_and_wait(kind: str, name: str, patch: dict[str, Any]) -> None:

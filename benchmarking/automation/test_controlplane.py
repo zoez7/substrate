@@ -15,6 +15,7 @@
 """Unit tests for controlplane.py:
 python3 benchmarking/automation/test_controlplane.py"""
 
+import json
 import os
 import unittest
 from unittest import mock
@@ -40,7 +41,7 @@ class ConfigTest(unittest.TestCase):
         # The install defines ate-api-server's shape; only what the block
         # sets is overridden.
         self.assertEqual(cfg["apiServer"], {"cpu": 2})
-        self.assertEqual(cfg["postgres"], {"stats": True, "args": []})
+        self.assertEqual(cfg["postgres"], {"stats": True, "args": [], "seed": None})
 
 
 class ValidateTest(unittest.TestCase):
@@ -51,6 +52,12 @@ class ValidateTest(unittest.TestCase):
              "postgres": {"stats": False}})
         controlplane.validate(
             {**API, "postgres": {"args": ["commit_delay=100", "max_wal_size=16GB"]}})
+        controlplane.validate(
+            {**API, "postgres": {"seed": {"mode": "self_contained", "actors": 10000000}}})
+        controlplane.validate(
+            {**API, "postgres": {"stats": False, "seed": {
+                "mode": "per_actor_template", "actors": 100, "templates": 10,
+                "specBytes": 1536, "prefix": "dormant-", "atespace": "benchmark"}}})
 
     def test_invalid(self):
         def api(**knobs):
@@ -83,6 +90,15 @@ class ValidateTest(unittest.TestCase):
             pg(args=[100]),
             # The settings ride on the restart stats makes.
             pg(stats=False, args=["commit_delay=100"]),
+            pg(seed="self_contained"),
+            pg(seed={"actors": 10}),
+            pg(seed={"mode": "inline", "actors": 10}),
+            pg(seed={"mode": "self_contained"}),
+            pg(seed={"mode": "self_contained", "actors": 0}),
+            pg(seed={"mode": "self_contained", "actors": 10, "specBytes": 0}),
+            pg(seed={"mode": "self_contained", "actors": 10, "prefix": ""}),
+            pg(seed={"mode": "self_contained", "actors": 10, "templates": 5}),
+            pg(seed={"mode": "self_contained", "actors": 10, "specbytes": 1536}),
         ]
         for block in bad:
             with self.assertRaises(ValueError, msg=repr(block)):
@@ -132,6 +148,45 @@ class ShapeTest(unittest.TestCase):
             ["enable_postgres_stats", "set_pool_max_conns", "resize_api_server"],
         )
 
+    # The seed goes in under the run's Postgres settings, and before
+    # ate-api-server rolls.
+    def test_seeds_after_the_postgres_restart(self):
+        calls = []
+        stub(self,
+             enable_postgres_stats=lambda *_: calls.append("enable_postgres_stats"),
+             seed_postgres=lambda seed: calls.append(("seed_postgres", seed)),
+             resize_api_server=lambda *_: calls.append("resize_api_server"),
+             run_no_check=lambda *_: None)
+        seed = {"mode": "self_contained", "actors": 10}
+        controlplane.shape(controlplane.config({**API, "postgres": {"seed": seed}}))
+        self.assertEqual(calls, ["enable_postgres_stats", ("seed_postgres", seed), "resize_api_server"])
+
+    def test_pauses_api_server_while_seeding_when_replicas_set(self):
+        calls = []
+        stub(self,
+             enable_postgres_stats=lambda *_: calls.append("enable_postgres_stats"),
+             _patch_and_wait=lambda kind, name, patch: calls.append(("patch", kind, name, patch)),
+             seed_postgres=lambda seed: calls.append(("seed_postgres", seed)),
+             resize_api_server=lambda *_: calls.append("resize_api_server"),
+             run_no_check=lambda *_: None)
+        seed = {"mode": "per_actor_template", "actors": 10}
+        controlplane.shape(controlplane.config(
+            {"apiServer": {"cpu": 4, "replicas": 4}, "postgres": {"seed": seed}}))
+        self.assertEqual(calls, [
+            "enable_postgres_stats",
+            ("patch", "deployment", "ate-api-server", {"spec": {"replicas": 0}}),
+            ("seed_postgres", seed),
+            "resize_api_server",
+        ])
+
+    def test_no_seed_by_default(self):
+        stub(self,
+             enable_postgres_stats=lambda *_: None,
+             seed_postgres=lambda seed: self.fail("seeded without a seed block"),
+             resize_api_server=lambda *_: None,
+             run_no_check=lambda *_: None)
+        controlplane.shape(controlplane.config(API))
+
     def test_unset_pool_size_keeps_the_install(self):
         calls = []
         stub(self,
@@ -177,6 +232,42 @@ class PostgresExporterTest(unittest.TestCase):
         admitted = self.admitted_ports()
         for port in exporter["ports"]:
             self.assertIn(port["name"], admitted)
+
+    def test_exporter_reads_the_wal_query(self):
+        patches, runs = [], []
+        stub(self,
+             _patch_and_wait=lambda kind, obj, patch: patches.append(patch),
+             run=lambda cmd, **kwargs: runs.append((cmd, kwargs)))
+        controlplane.enable_postgres_stats([])
+        # The ConfigMap is applied before the patch that mounts it.
+        cmd, kwargs = runs[0]
+        self.assertEqual(cmd, ["kubectl", "apply", "-f", "-"])
+        configmap = json.loads(kwargs["input"])
+        self.assertEqual(configmap["metadata"],
+                         {"name": "postgres-exporter-queries", "namespace": "ate-system"})
+        queries = yaml.safe_load(configmap["data"]["queries.yaml"])
+        self.assertEqual([next(iter(m)) for m in queries["pg_stat_wal"]["metrics"]],
+                         ["records", "fpi", "bytes"])
+        pod = patches[0]["spec"]["template"]["spec"]
+        self.assertEqual(pod["volumes"],
+                         [{"name": "exporter-queries", "configMap": {"name": "postgres-exporter-queries"}}])
+        exporter = next(c for c in pod["containers"] if c["name"] == "postgres-exporter")
+        mount = next(m for m in exporter["volumeMounts"] if m["name"] == "exporter-queries")
+        self.assertIn(f"--extend.query-path={mount['mountPath']}/queries.yaml", exporter["args"])
+
+
+class PgseedArgsTest(unittest.TestCase):
+    def test_only_the_knobs_given(self):
+        self.assertEqual(
+            controlplane.pgseed_args({"mode": "self_contained", "actors": 10}),
+            ["--mode=self_contained", "--actors=10"],
+        )
+        self.assertEqual(
+            controlplane.pgseed_args({"mode": "per_actor_template", "actors": 10, "templates": 5,
+                                      "specBytes": 1536, "prefix": "dormant-", "atespace": "benchmark"}),
+            ["--mode=per_actor_template", "--actors=10", "--templates=5", "--spec-bytes=1536",
+             "--prefix=dormant-", "--atespace=benchmark"],
+        )
 
 
 class PostgresArgsTest(unittest.TestCase):

@@ -119,6 +119,41 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(got["pg_walwrite_wait_conns"], 42.0)
         self.assertEqual(got["pg_lock_wait_conns"], 3.0)
 
+    def test_dormant_actors_get_their_own_columns(self):
+        got = self.summarize([
+            ('locust_requests_total{name="ResumeActorDormant"', value(290)),
+            ('server_duration_milliseconds_sum{name="ResumeActorDormant"', value(12)),
+            ('server_duration_milliseconds_sum{name="SuspendActorAsyncDormant"', value(7)),
+        ])
+        self.assertAlmostEqual(got["dormant_resume_rps"], 2.0)
+        self.assertEqual(got["dormant_resume_server_mean_ms"], 12.0)
+        self.assertEqual(got["dormant_pause_server_mean_ms"], 7.0)
+        self.assertIsNone(got["resume_rps"])
+        self.assertIsNone(got["resume_server_mean_ms"])
+
+    def test_wal_is_per_cycle_of_both_kinds_of_actor(self):
+        got = self.summarize([
+            ('locust_requests_total{name="ResumeActorCold"', value(900)),
+            ('locust_requests_total{name="ResumeActorDormant"', value(100)),
+            ("pg_stat_wal_bytes", value(5_000_000)),
+        ])
+        self.assertAlmostEqual(got["pg_wal_bytes_per_s"], 5_000_000 / 145)
+        self.assertAlmostEqual(got["pg_wal_bytes_per_cycle"], 5000.0)
+
+    def test_wal_per_cycle_is_none_without_cycles_or_wal(self):
+        self.assertIsNone(self.summarize([("pg_stat_wal_bytes", value(5))])["pg_wal_bytes_per_cycle"])
+        got = self.summarize([('locust_requests_total{name="ResumeActorCold"', value(900))])
+        self.assertIsNone(got["pg_wal_bytes_per_cycle"])
+        self.assertIsNone(got["pg_wal_bytes_per_s"])
+
+    def test_row_updates_are_per_table(self):
+        got = self.summarize([
+            ('relname="actors"', value(0)),
+            ('relname="actor_statuses"', value(580)),
+        ])
+        self.assertEqual(got["pg_actors_row_updates_per_s"], 0.0)
+        self.assertAlmostEqual(got["pg_actor_statuses_row_updates_per_s"], 4.0)
+
     def test_query_trims_the_url_and_times_out(self):
         opened = []
 

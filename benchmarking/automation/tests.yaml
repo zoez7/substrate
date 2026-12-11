@@ -203,6 +203,17 @@
 #                  a postgres_exporter sidecar, scraped by monitoring.yaml.
 #   args           Optional. Postgres settings as name=value (e.g.
 #                  commit_delay=100), applied in the restart stats makes.
+#   seed           Optional. Suspended Actors to load straight into Postgres
+#                  before the run, so that it has more Actors than Postgres
+#                  holds in memory: {mode, actors} are required, mode one of
+#                  shared_template, per_actor_template and self_contained.
+#                  Optional templates (per_actor_template only; default one
+#                  per Actor), specBytes (default 1536), prefix (default
+#                  "dormant-") and atespace (default "benchmark", the
+#                  runner's). Every spec is padded differently, with bytes
+#                  Postgres cannot compress. resumepaused wakes the seeded
+#                  Actors with --dormant-actor-pct, --dormant-actor-prefix
+#                  and --dormant-actor-count.
 # The block leaves placement to the install. A capacity run sets
 # --cordon-system-infra-components in ateArgs, which keeps ate-api-server and
 # Postgres off the nodes that run the load, on the tainted pools that flag
@@ -865,6 +876,275 @@ tests:
         memory: 4Gi
         poolMaxConns: 64
     flags:
+      - "--ladder-spawn-rate"
+      - "50"
+      - "--ladder"
+      - "50:2m@20,50:2m@50"
+  # Where an Actor's spec lives, compared on the fake data plane: one shared
+  # ActorTemplate, an ActorTemplate per Actor, or the Actor itself. The three
+  # differ in nothing else. Each seeds 10 million suspended Actors with a
+  # 1.5 KB spec, more than Postgres's 2Gi holds, and 1000 users cycle their
+  # own Actors at 250, 500, 1000, and 1500 cold resumes/s. One cycle in ten
+  # wakes a seeded Actor instead, recorded as ResumeActorDormant. fake-atelet
+  # answers at once, so the latency is the control plane's.
+  # 4 replicas x (64 + 5) connections need max_connections above the
+  # default 100. max_wal_size keeps checkpoints, and the full page images
+  # that follow one, on the timer in every run.
+  - name: ateapi_spec_placement_shared_template
+    type: locust
+    description: "Spec placement on the fake data plane: one shared ActorTemplate, 10M seeded Actors, 250-1500 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 20m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "8"
+    runnerMemory: "4Gi"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 4
+        cpu: 4
+        memory: 8Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_connections=400"
+          - "max_wal_size=16GB"
+        seed:
+          mode: shared_template
+          actors: 10000000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "shared_template"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "10000000"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:5m@250,1000:5m@500,1000:5m@1000,1000:5m@1500"
+  - name: ateapi_spec_placement_per_actor_template
+    type: locust
+    description: "Spec placement on the fake data plane: an ActorTemplate per Actor, 10M seeded Actors and templates, 250-1500 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 20m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "8"
+    runnerMemory: "4Gi"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 4
+        cpu: 4
+        memory: 8Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_connections=400"
+          - "max_wal_size=16GB"
+        seed:
+          mode: per_actor_template
+          actors: 10000000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "per_actor_template"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "10000000"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:5m@250,1000:5m@500,1000:5m@1000,1000:5m@1500"
+  - name: ateapi_spec_placement_self_contained
+    type: locust
+    description: "Spec placement on the fake data plane: Actors that carry their spec, 10M seeded Actors, 250-1500 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 20m
+    users: 1000
+    workerCount: 200
+    actorCPU: "10m"
+    runnerCpu: "8"
+    runnerMemory: "4Gi"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 4
+        cpu: 4
+        memory: 8Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_connections=400"
+          - "max_wal_size=16GB"
+        seed:
+          mode: self_contained
+          actors: 10000000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "self_contained"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "10000000"
+      - "--ladder-spawn-rate"
+      - "1000"
+      - "--ladder"
+      - "1000:5m@250,1000:5m@500,1000:5m@1000,1000:5m@1500"
+  # The three above at a size that fits 4-CPU node pools, to check the
+  # seeding, the flags and the per-step rows end to end in minutes: 100000
+  # seeded Actors, which Postgres holds in memory, 50 users, and one
+  # ate-api-server at 2 CPUs.
+  - name: ateapi_spec_placement_100k_shared_template
+    type: locust
+    description: "Spec placement on the fake data plane, small: one shared ActorTemplate, 100K seeded Actors, 20 then 50 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 4m
+    users: 50
+    workerCount: 2
+    actorCPU: "10m"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_wal_size=16GB"
+        seed:
+          mode: shared_template
+          actors: 100000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "shared_template"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "100000"
+      - "--ladder-spawn-rate"
+      - "50"
+      - "--ladder"
+      - "50:2m@20,50:2m@50"
+  - name: ateapi_spec_placement_100k_per_actor_template
+    type: locust
+    description: "Spec placement on the fake data plane, small: an ActorTemplate per Actor, 100K seeded Actors, 20 then 50 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 4m
+    users: 50
+    workerCount: 2
+    actorCPU: "10m"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_wal_size=16GB"
+        seed:
+          mode: per_actor_template
+          actors: 100000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "per_actor_template"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "100000"
+      - "--ladder-spawn-rate"
+      - "50"
+      - "--ladder"
+      - "50:2m@20,50:2m@50"
+  - name: ateapi_spec_placement_100k_self_contained
+    type: locust
+    description: "Spec placement on the fake data plane, small: Actors that carry their spec, 100K seeded Actors, 20 then 50 cold resumes/s"
+    targetCluster: dev
+    file: /app/tests/resumepaused.py,/app/shapes/ladder_shape.py
+    duration: 4m
+    users: 50
+    workerCount: 2
+    actorCPU: "10m"
+    isolate:
+      delay: 0s
+    ateArgs:
+      - "--cordon-system-infra-components"
+    controlPlane:
+      apiServer:
+        replicas: 1
+        cpu: 2
+        memory: 4Gi
+        poolMaxConns: 64
+      postgres:
+        args:
+          - "max_wal_size=16GB"
+        seed:
+          mode: self_contained
+          actors: 100000
+          specBytes: 1536
+    flags:
+      - "--actor-spec-mode"
+      - "self_contained"
+      - "--actor-spec-bytes"
+      - "1536"
+      - "--dormant-actor-pct"
+      - "10"
+      - "--dormant-actor-prefix"
+      - "dormant-"
+      - "--dormant-actor-count"
+      - "100000"
       - "--ladder-spawn-rate"
       - "50"
       - "--ladder"
