@@ -624,11 +624,10 @@ message Actor {
   ResourceMetadata metadata = 1;
 
   // actor_template references the ActorTemplate this Actor is based on.
+  // Exactly one of actor_template and spec is set.
   //
-  // (-- TODO: replace with full actor_template spec if we decide to make each
-  // Actor self-contained. --)
-  //
-  // +k8s:required
+  // +k8s:optional
+  // +k8s:unionMember
   // +k8s:subfield(atespace)=+k8s:required
   // +k8s:mutable
   ObjectRef actor_template = 2;
@@ -656,6 +655,41 @@ message Actor {
   //
   // +k8s:optional
   ActorStatus status = 5;
+
+  // spec is the workload this Actor runs, held on the Actor itself instead of
+  // in an ActorTemplate. Exactly one of actor_template and spec is set.
+  // Prototype only.
+  //
+  // +k8s:optional
+  // +k8s:unionMember
+  // +k8s:mutable
+  // +k8s:customValidation # volume mounts must reference declared volumes
+  ActorSpec spec = 6;
+}
+
+// ActorSpec is the workload part of an ActorTemplate. Field numbers match the
+// fields of the same name on ActorTemplate.
+message ActorSpec {
+  // +k8s:required # at least one container
+  // +k8s:maxItems=10
+  // +k8s:listType=map
+  // +k8s:listMapKey=name
+  repeated Container containers = 3;
+
+  // +k8s:optional
+  // +k8s:maxItems=32
+  // +k8s:listType=map
+  // +k8s:listMapKey=name
+  repeated Volume volumes = 4;
+
+  // +k8s:optional
+  SnapshotConfig snapshot_config = 5;
+
+  // +k8s:required
+  // +k8s:subfield(limits)=+k8s:required
+  // +k8s:subfield(limits)=+k8s:subfield(cpu_millicores)=+k8s:required
+  // +k8s:subfield(limits)=+k8s:subfield(memory_bytes)=+k8s:required
+  ResourceRequirements resources = 6;
 }
 
 // EgressPolicy is an egress policy resource nested under an Actor. An Actor has
@@ -1346,6 +1380,14 @@ message TagStatus {
   // +k8s:format=k8s-uuid
   // +k8s:immutable
   string actor_template_uid = 2;
+
+  // spec is the source actor's spec when the tag was created. Set only when
+  // the source actor carries a spec instead of an actor_template. Prototype
+  // only.
+  //
+  // +k8s:optional
+  // +k8s:immutable
+  ActorSpec spec = 3;
 }
 
 // Tag is an Atespace-owned, stable name for one external snapshot. The

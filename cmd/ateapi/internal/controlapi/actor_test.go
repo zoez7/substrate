@@ -1418,3 +1418,100 @@ func TestResumeActor_PreconditionCheckedUnderLease(t *testing.T) {
 		t.Errorf("ResumeActor changed the recreated actor (-recreated +stored):\n%s", diff)
 	}
 }
+
+// TestCreateActor_SpecAndTag covers which tags an actor may be created from,
+// by whether the actor and the tag's source actor carry a template or a spec.
+func TestCreateActor_SpecAndTag(t *testing.T) {
+	dataVolume := &ateapi.Volume{Name: "data", DurableDir: &ateapi.DurableDirVolumeSource{}}
+	withData := func(s *ateapi.ActorSpec) {
+		s.Volumes = []*ateapi.Volume{dataVolume}
+		s.Containers[0].VolumeMounts = []*ateapi.VolumeMount{{Name: "data", MountPath: "/data"}}
+	}
+	otherCommand := func(s *ateapi.ActorSpec) { s.Containers[0].Command = []string{"/bin/other"} }
+
+	tests := []struct {
+		name string
+		// actorSpec is the actor's spec; nil creates the actor from the template.
+		actorSpec *ateapi.ActorSpec
+		// tagSpec is the spec of the tag's source actor; nil means the tag
+		// was taken from an actor of the template.
+		tagSpec  *ateapi.ActorSpec
+		wantCode codes.Code
+	}{{
+		name: "template actor, tag from the template",
+	}, {
+		name:     "template actor, tag from a spec",
+		tagSpec:  validActorSpec(withData),
+		wantCode: codes.FailedPrecondition,
+	}, {
+		name:      "spec actor, tag from the same spec",
+		actorSpec: validActorSpec(withData),
+		tagSpec:   validActorSpec(withData),
+	}, {
+		name:      "spec actor, tag from a spec with another command",
+		actorSpec: validActorSpec(withData, otherCommand),
+		tagSpec:   validActorSpec(withData),
+	}, {
+		name:      "spec actor, tag from a spec with other volumes",
+		actorSpec: validActorSpec(),
+		tagSpec:   validActorSpec(withData),
+		wantCode:  codes.FailedPrecondition,
+	}, {
+		name:      "spec actor, tag from the template",
+		actorSpec: validActorSpec(),
+		wantCode:  codes.FailedPrecondition,
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			persistence := newTestPersistence(t)
+			storetest.MustCreateAtespace(t, ctx, persistence, "team-a")
+			tmpl := seedSubstrateTemplate(t, ctx, persistence, "tmpl")
+
+			tagUID := tmpl.GetMetadata().GetUid()
+			if tc.tagSpec != nil {
+				var err error
+				if tagUID, err = specUID(tc.tagSpec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tag := &ateapi.Tag{
+				Metadata:    &ateapi.ResourceMetadata{Atespace: "team-a", Name: "tag"},
+				SourceActor: &ateapi.ObjectRef{Atespace: "team-a", Name: "source"},
+				Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: tagUID,
+					Spec:             tc.tagSpec,
+					Snapshot:         newDurableSnapshot(1, ateapi.SnapshotOwner_SNAPSHOT_OWNER_TAG, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, tagUID, someActorUID, "gs://bucket/atespaces/team-a/tags/"+someActorUID, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED),
+				},
+			}
+			if _, err := persistence.CreateTag(ctx, tag); err != nil {
+				t.Fatal(err)
+			}
+
+			actor := &ateapi.Actor{
+				Metadata:  &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor"},
+				SourceTag: &ateapi.ObjectRef{Atespace: "team-a", Name: "tag"},
+			}
+			if tc.actorSpec != nil {
+				actor.Spec = tc.actorSpec
+			} else {
+				actor.ActorTemplate = resources.ActorTemplateRefFromActorTemplate(tmpl).ToObjectRef()
+			}
+			svc := &ServiceImpl{gates: testGates, store: persistence}
+			created, err := svc.CreateActor(ctx, actor)
+			if apierror.Code(err) != tc.wantCode {
+				t.Fatalf("CreateActor = %v, want %v", err, tc.wantCode)
+			}
+			if err != nil {
+				return
+			}
+			// The borrowed snapshot keeps the tag's UID. A resume compares it
+			// with the actor's own to choose between memory and volumes.
+			snap := findLatestDurableSnapshot(created.GetStatus(), ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED)
+			if snap.GetActorTemplateUid() != tagUID {
+				t.Errorf("snapshot actor_template_uid = %q, want the tag's %q", snap.GetActorTemplateUid(), tagUID)
+			}
+		})
+	}
+}

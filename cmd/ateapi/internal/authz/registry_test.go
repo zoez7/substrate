@@ -137,6 +137,25 @@ func TestDefaultRPCPermissions(t *testing.T) {
 			},
 		},
 		{
+			name:       "CreateActor with a spec checks no template",
+			fullMethod: ateapi.Control_CreateActor_FullMethodName,
+			req:        &ateapi.CreateActorRequest{Actor: &ateapi.Actor{Metadata: actorMeta, Spec: &ateapi.ActorSpec{}}},
+			want:       []check{{RelationCanCreateActor, "atespace:team-a"}},
+		},
+		{
+			name:       "CreateActor with a spec from a tag checks the tag",
+			fullMethod: ateapi.Control_CreateActor_FullMethodName,
+			req: &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+				Metadata:  actorMeta,
+				Spec:      &ateapi.ActorSpec{},
+				SourceTag: &ateapi.ObjectRef{Atespace: "team-b", Name: "v1"},
+			}},
+			want: []check{
+				{RelationCanCreateActor, "atespace:team-a"},
+				{RelationCanUseTag, "tag:team-b/v1"},
+			},
+		},
+		{
 			name:       "GetActor",
 			fullMethod: ateapi.Control_GetActor_FullMethodName,
 			req:        &ateapi.GetActorRequest{Actor: actorRef},
@@ -162,6 +181,12 @@ func TestDefaultRPCPermissions(t *testing.T) {
 				{RelationCanUpdate, "actor:team-a/runner"},
 				{RelationCanUseTemplate, "actor_template:shared/tmpl"},
 			},
+		},
+		{
+			name:       "UpdateActor with a spec checks no template",
+			fullMethod: ateapi.Control_UpdateActor_FullMethodName,
+			req:        &ateapi.UpdateActorRequest{Actor: &ateapi.Actor{Metadata: actorMeta, Spec: &ateapi.ActorSpec{}}},
+			want:       []check{{RelationCanUpdate, "actor:team-a/runner"}},
 		},
 		{
 			name:       "DeleteActor",

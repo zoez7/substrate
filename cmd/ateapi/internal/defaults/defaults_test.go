@@ -227,3 +227,46 @@ func TestGoldenSnapshotDefaults(t *testing.T) {
 		})
 	}
 }
+
+// A spec on an actor and the copy a tag records get the same defaults, so a
+// spec read from a tag is unchanged when it is sent on a new actor. Neither
+// gets a golden_snapshot_config.
+func TestApplyActorSpecDefaults(t *testing.T) {
+	newSpec := func() *ateapi.ActorSpec {
+		return &ateapi.ActorSpec{Containers: []*ateapi.Container{{
+			Name:        "main",
+			WakeupProbe: &ateapi.WakeupProbe{HttpGet: &ateapi.HttpGetAction{Port: 80}},
+		}}}
+	}
+	actor := &ateapi.Actor{Spec: newSpec()}
+	Apply(actor)
+	tag := &ateapi.Tag{Status: &ateapi.TagStatus{Spec: newSpec()}}
+	Apply(tag)
+
+	want := &ateapi.ActorSpec{
+		Containers: []*ateapi.Container{{
+			Name:        "main",
+			WakeupProbe: &ateapi.WakeupProbe{TimeoutSeconds: 30, HttpGet: &ateapi.HttpGetAction{Port: 80, Path: "/"}},
+		}},
+		SnapshotConfig: &ateapi.SnapshotConfig{PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY},
+	}
+	if !proto.Equal(actor.GetSpec(), want) {
+		t.Errorf("actor spec = %v, want %v", actor.GetSpec(), want)
+	}
+	if !proto.Equal(tag.GetStatus().GetSpec(), want) {
+		t.Errorf("tag spec = %v, want %v", tag.GetStatus().GetSpec(), want)
+	}
+
+	// Applying the defaults again, as each store read does, changes nothing.
+	Apply(actor)
+	if !proto.Equal(actor.GetSpec(), want) {
+		t.Errorf("actor spec after a second Apply = %v, want %v", actor.GetSpec(), want)
+	}
+
+	// An actor that references a template has no spec to default.
+	ref := &ateapi.Actor{ActorTemplate: &ateapi.ObjectRef{Atespace: "ns", Name: "tmpl"}}
+	Apply(ref)
+	if ref.GetSpec() != nil {
+		t.Errorf("actor with a template reference got spec %v", ref.GetSpec())
+	}
+}

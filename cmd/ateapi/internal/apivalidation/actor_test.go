@@ -86,9 +86,27 @@ func TestValidateCreateActorRequest(t *testing.T) {
 		validReq(validActor(withActorTemplate("as", "tmpl"))),
 		nil,
 	}, {
-		"missing actor.actor_template",
+		"neither actor.actor_template nor actor.spec",
 		validReq(validActor(func(a *ateapi.Actor) { a.ActorTemplate = nil })),
-		field.ErrorList{field.Required(field.NewPath("actor", "actor_template"), "")},
+		field.ErrorList{field.Invalid(field.NewPath("actor"), nil, "").WithOrigin("union")},
+	}, {
+		"actor.spec instead of actor.actor_template",
+		validReq(validActor(withSpec())),
+		nil,
+	}, {
+		"both actor.actor_template and actor.spec",
+		validReq(validActor(func(a *ateapi.Actor) { a.Spec = specOf(validActorTemplate()) })),
+		field.ErrorList{field.Invalid(field.NewPath("actor"), nil, "").WithOrigin("union")},
+	}, {
+		"actor.spec without containers",
+		validReq(validActor(withSpec(func(s *ateapi.ActorSpec) { s.Containers = nil }))),
+		field.ErrorList{field.Required(field.NewPath("actor", "spec", "containers"), "")},
+	}, {
+		"actor.spec mounts an undeclared volume",
+		validReq(validActor(withSpec(func(s *ateapi.ActorSpec) {
+			s.Containers[0].VolumeMounts = []*ateapi.VolumeMount{{Name: "data", MountPath: "/data"}}
+		}))),
+		field.ErrorList{field.Invalid(field.NewPath("actor", "spec", "containers").Index(0).Child("volume_mounts").Index(0).Child("name"), nil, "")},
 	}, {
 		"missing actor.actor_template.atespace",
 		validReq(validActor(withActorTemplate("", "tmpl"))),
@@ -232,7 +250,7 @@ func TestValidateActorUpdate(t *testing.T) {
 		name:   "clear actor.actor_template",
 		oldVal: validInput(withActorTemplate("as", "nm")),
 		newVal: validOutput(func(a *ateapi.Actor) { a.ActorTemplate = nil }),
-		want:   field.ErrorList{field.Required(field.NewPath("actor_template"), "")},
+		want:   field.ErrorList{field.Invalid(nil, nil, "").WithOrigin("union")},
 	}, {
 		name:   "add actor.source_tag",
 		oldVal: validInput(),
@@ -1346,5 +1364,26 @@ func TestValidateMintActorJWTRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assertValidateErr(t, ValidateMintActorJWTRequest(context.Background(), gates, tt.req), tt.want)
 		})
+	}
+}
+
+// specOf returns the workload fields of template as a spec.
+func specOf(template *ateapi.ActorTemplate) *ateapi.ActorSpec {
+	return &ateapi.ActorSpec{
+		Containers:     template.GetContainers(),
+		Volumes:        template.GetVolumes(),
+		SnapshotConfig: template.GetSnapshotConfig(),
+		Resources:      template.GetResources(),
+	}
+}
+
+// withSpec replaces the actor's template reference with a valid spec.
+func withSpec(mutations ...func(*ateapi.ActorSpec)) func(*ateapi.Actor) {
+	return func(a *ateapi.Actor) {
+		a.ActorTemplate = nil
+		a.Spec = specOf(validActorTemplate())
+		for _, m := range mutations {
+			m(a.Spec)
+		}
 	}
 }

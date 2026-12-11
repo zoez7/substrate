@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/uuid"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
@@ -30,6 +31,7 @@ import (
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -508,5 +510,62 @@ func TestUpdateActorTemplateMetadata(t *testing.T) {
 		if _, err := impl.MarkActorTemplateForDeletion(ctx, ref, store.Precondition{UID: updated.GetMetadata().GetUid(), Version: updated.GetMetadata().GetVersion()}, mutate); apierror.Code(err) != codes.Internal {
 			t.Errorf("MarkActorTemplateForDeletion mutating %s: error = %v, want an Internal error", name, err)
 		}
+	}
+}
+
+// validActorSpec returns the workload fields of validActorTemplate as a spec.
+func validActorSpec(mutations ...func(*ateapi.ActorSpec)) *ateapi.ActorSpec {
+	template := validActorTemplate()
+	spec := &ateapi.ActorSpec{
+		Containers:     template.GetContainers(),
+		SnapshotConfig: template.GetSnapshotConfig(),
+		Resources:      template.GetResources(),
+	}
+	for _, m := range mutations {
+		m(spec)
+	}
+	return spec
+}
+
+// TestResolveActorTemplate_Spec checks that an actor with a spec resolves to a
+// template built from it without reading the store, and that the template's
+// UID follows the spec's content.
+func TestResolveActorTemplate_Spec(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	resolve := func(spec *ateapi.ActorSpec) *ateapi.ActorTemplate {
+		t.Helper()
+		actor := &ateapi.Actor{
+			Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor"},
+			Spec:     spec,
+		}
+		got, err := resolveActorTemplate(ctx, persistence, actor)
+		if err != nil {
+			t.Fatalf("resolveActorTemplate: %v", err)
+		}
+		return got
+	}
+
+	base := resolve(validActorSpec())
+	if got := base.GetMetadata().GetAtespace(); got != "team-a" {
+		t.Errorf("template atespace = %q, want the actor's", got)
+	}
+	if !proto.Equal(base.GetContainers()[0], validActorSpec().GetContainers()[0]) {
+		t.Errorf("template containers = %v, want the spec's", base.GetContainers())
+	}
+	if _, err := uuid.Parse(base.GetMetadata().GetUid()); err != nil {
+		t.Errorf("template uid %q is not a UUID: %v", base.GetMetadata().GetUid(), err)
+	}
+
+	same := resolve(validActorSpec())
+	if same.GetMetadata().GetUid() != base.GetMetadata().GetUid() {
+		t.Errorf("equal specs got uids %q and %q, want the same", base.GetMetadata().GetUid(), same.GetMetadata().GetUid())
+	}
+
+	changed := resolve(validActorSpec(func(s *ateapi.ActorSpec) {
+		s.Containers[0].Command = []string{"/bin/other"}
+	}))
+	if changed.GetMetadata().GetUid() == base.GetMetadata().GetUid() {
+		t.Errorf("specs with different commands share uid %q", base.GetMetadata().GetUid())
 	}
 }
