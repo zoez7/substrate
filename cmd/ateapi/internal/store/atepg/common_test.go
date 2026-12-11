@@ -31,14 +31,14 @@ import (
 // clearAll truncates every table so the next test starts from an empty store
 // without paying for a fresh database. Nothing in production mass-deletes
 // state, so the statement lives here rather than on Persistence.
-func clearAll(t *testing.T, p *Persistence) {
+func clearAll(t testing.TB, p *Persistence) {
 	t.Helper()
 	if _, err := p.pool.Exec(context.Background(), `TRUNCATE atespaces, global_access_policy, atespace_access_policies, actors, actor_egress_policies, actor_templates, tags, external_volumes, workers, worker_assignments, leases, worker_outbox, worker_outbox_trim, csi_drivers, external_volume_classes, tuple, changelog`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 }
 
-func setupPostgresPersistence(t *testing.T) *Persistence {
+func setupPostgresPersistence(t testing.TB) *Persistence {
 	t.Helper()
 	ctx := context.Background()
 	p, err := NewPersistence(ctx, requirePool(t))
@@ -53,7 +53,7 @@ func setupPostgresPersistence(t *testing.T) *Persistence {
 
 // setTestPolicyManager gives p an OpenFGA-backed PolicyManager, as the server
 // always does.
-func setTestPolicyManager(t *testing.T, p *Persistence) {
+func setTestPolicyManager(t testing.TB, p *Persistence) {
 	t.Helper()
 	fgaServer, err := authz.NewOpenFGAServer(p.pool)
 	if err != nil {
@@ -76,7 +76,7 @@ func newTestAtespace(name string) *ateapi.Atespace {
 	return &ateapi.Atespace{Metadata: &ateapi.ResourceMetadata{Name: name}}
 }
 
-func createTestAtespace(t *testing.T, s *Persistence, name string) {
+func createTestAtespace(t testing.TB, s *Persistence, name string) {
 	t.Helper()
 	if _, err := s.CreateAtespace(context.Background(), newTestAtespace(name)); err != nil {
 		t.Fatalf("CreateAtespace(%q) failed: %v", name, err)
